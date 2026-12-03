@@ -56,14 +56,20 @@ La comprobación de tipo usa `startswith("application/json")`, por lo que acepta
 - El workflow CI visible ejecuta pruebas Python 3.10–3.14 y una prueba de integración con Tor real. CodeQL analiza Python y JavaScript.
 - La cadena de custodia registra hashes de artefactos y acciones en SQLite, pero la base de datos y el manifiesto locales siguen siendo modificables por quien controle el sistema.
 
-## Plan de trabajo para v0.6.0
+## Estado de implementación en la rama de trabajo
 
-1. Corregir H-01 y añadir pruebas de traversal y symlinks.
-2. Corregir H-03 con escritura serializada y atómica.
-3. Corregir H-04 y añadir pruebas HTTP.
-4. Añadir una exportación/verificación del digest del manifiesto para anclaje externo, manteniendo compatibilidad.
-5. Revisar la lectura limitada del cuerpo HTTP de Tor y reforzar pruebas de descarga.
-6. Ejecutar Ruff, pytest, Docker + Tor y CodeQL; revisar el diff antes de abrir PR.
+- [x] H-01: se limita la verificación a rutas relativas dentro del directorio autorizado; se rechazan rutas absolutas, traversal y symlinks que resuelvan fuera.
+- [x] H-03: actualización del manifiesto serializada dentro del proceso, temporal único y sustitución atómica.
+- [x] H-04: media type JSON exacto, rechazo de longitudes negativas/malformadas, longitudes duplicadas y Transfer-Encoding no soportado.
+- [x] Pruebas añadidas para traversal, rutas absolutas, symlinks, escrituras concurrentes y cabeceras HTTP inválidas.
+- [ ] Anclaje externo del manifiesto: pendiente de diseño e implementación.
+- [ ] Revisión adicional del cliente Tor, pruebas completas y CI de la rama.
+
+## Plan de trabajo restante para v0.6.0
+
+1. Añadir una exportación/verificación del digest del manifiesto para anclaje externo, manteniendo compatibilidad.
+2. Revisar la lectura limitada del cuerpo HTTP de Tor y reforzar pruebas de descarga.
+3. Ejecutar Ruff, pytest, Docker + Tor y CodeQL; revisar el diff antes de solicitar revisión.
 
 ## Criterios de aceptación
 
