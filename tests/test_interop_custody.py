@@ -151,7 +151,9 @@ def test_verify_rejects_manifest_path_traversal(tmp_path):
     outside.write_text("not evidence", encoding="utf-8")
     manifest = tmp_path / "manifest.json"
     manifest.write_text(
-        json.dumps(\n            {"entries": [{"file": "../outside-evidence.txt", "sha256": sha256_file(outside)}]}\n        ),
+        json.dumps(
+            {"entries": [{"file": "../outside-evidence.txt", "sha256": sha256_file(outside)}]}
+        ),
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="ruta de evidencia"):
