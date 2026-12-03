@@ -482,7 +482,7 @@ class RequestHandler(BaseHTTPRequestHandler):
                 raise HttpError(HTTPStatus.FORBIDDEN, "Origin no permitido")
 
         content_types = self.headers.get_all("Content-Type", [])
-        media_type = content_types[0].split(";", 1)[0].strip().lower() if len(content_types) == 1 else ""
+        media_type = (\n            content_types[0].split(";", 1)[0].strip().lower()\n            if len(content_types) == 1\n            else ""\n        )
         if media_type != "application/json":
             raise HttpError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "se espera application/json")
 
