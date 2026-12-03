@@ -469,17 +469,36 @@ class RequestHandler(BaseHTTPRequestHandler):
         if not hmac.compare_digest(token, self.app.csrf_token):
             raise HttpError(HTTPStatus.FORBIDDEN, "token CSRF inválido")
         origin = self.headers.get("Origin")
-        if origin is not None and urlsplit(origin).netloc not in self.app.allowed_hosts:
-            raise HttpError(HTTPStatus.FORBIDDEN, "Origin no permitido")
-        if not self.headers.get("Content-Type", "").startswith("application/json"):
+        if origin is not None:
+            parsed_origin = urlsplit(origin)
+            if (
+                parsed_origin.scheme != "http"
+                or parsed_origin.netloc not in self.app.allowed_hosts
+                or parsed_origin.path
+                or parsed_origin.query
+                or parsed_origin.fragment
+                or parsed_origin.username is not None
+            ):
+                raise HttpError(HTTPStatus.FORBIDDEN, "Origin no permitido")
+
+        content_types = self.headers.get_all("Content-Type", [])
+        media_type = content_types[0].split(";", 1)[0].strip().lower() if len(content_types) == 1 else ""
+        if media_type != "application/json":
             raise HttpError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "se espera application/json")
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError as exc:
-            raise HttpError(HTTPStatus.BAD_REQUEST, "Content-Length inválido") from exc
+
+        # Este servidor no implementa cuerpos chunked. Rechazarlos evita interpretar
+        # de forma distinta el encuadre HTTP y mantiene un límite verificable.
+        if self.headers.get("Transfer-Encoding") is not None:
+            raise HttpError(HTTPStatus.BAD_REQUEST, "Transfer-Encoding no soportado")
+        content_lengths = self.headers.get_all("Content-Length", [])
+        if len(content_lengths) != 1 or not re.fullmatch(r"\\d+", content_lengths[0].strip()):
+            raise HttpError(HTTPStatus.BAD_REQUEST, "Content-Length inválido")
+        length = int(content_lengths[0])
         if length > MAX_BODY_BYTES:
             raise HttpError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "cuerpo demasiado grande")
         raw = self.rfile.read(length) if length > 0 else b"{}"
+        if len(raw) != length and length > 0:
+            raise HttpError(HTTPStatus.BAD_REQUEST, "cuerpo incompleto")
         try:
             data = json.loads(raw or b"{}")
         except json.JSONDecodeError as exc:
