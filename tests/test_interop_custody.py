@@ -145,7 +145,6 @@ def test_verify_errors(tmp_path):
         verify_manifest(tmp_path)
 
 
-
 def test_verify_rejects_manifest_path_traversal(tmp_path):
     outside = tmp_path.parent / "outside-evidence.txt"
     outside.write_text("not evidence", encoding="utf-8")
@@ -196,6 +195,8 @@ def test_record_artifact_rejects_file_outside_manifest_dir(conn, tmp_path):
 
 def test_concurrent_artifact_records_are_not_lost(tmp_path):
     database = tmp_path / "audit.db"
+    bootstrap = connect(database)
+    bootstrap.close()
 
     def record(index):
         artifact = tmp_path / f"artifact-{index}.txt"
