@@ -8,9 +8,9 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from dataclasses import dataclass
 
 import regex as bounded_regex
-from dataclasses import dataclass
 
 MAX_PATTERN_LEN = 1_000
 REGEX_TIMEOUT_SECONDS = 0.05
