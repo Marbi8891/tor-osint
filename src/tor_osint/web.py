@@ -483,9 +483,7 @@ class RequestHandler(BaseHTTPRequestHandler):
 
         content_types = self.headers.get_all("Content-Type", [])
         media_type = (
-            content_types[0].split(";", 1)[0].strip().lower()
-            if len(content_types) == 1
-            else ""
+            content_types[0].split(";", 1)[0].strip().lower() if len(content_types) == 1 else ""
         )
         if media_type != "application/json":
             raise HttpError(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "se espera application/json")
