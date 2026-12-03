@@ -137,6 +137,34 @@ def test_post_requires_json_content_type(client):
     assert status == 415
 
 
+def test_post_rejects_jsonp_media_type(client):
+    status, data = client.json(
+        "POST", "/api/report", {}, {"Content-Type": "application/jsonp"}
+    )
+    assert status == 415 and "application/json" in data["error"]
+
+
+def test_post_rejects_negative_content_length(client):
+    status, data = client.json(
+        "POST", "/api/report", {}, {"Content-Length": "-1"}
+    )
+    assert status == 400 and "Content-Length" in data["error"]
+
+
+def test_post_rejects_transfer_encoding(client):
+    status, data = client.json(
+        "POST", "/api/report", {}, {"Transfer-Encoding": "chunked"}
+    )
+    assert status == 400 and "Transfer-Encoding" in data["error"]
+
+
+def test_post_rejects_non_http_origin(client):
+    status, _ = client.json(
+        "POST", "/api/report", {}, {"Origin": "javascript://127.0.0.1"}
+    )
+    assert status == 403
+
+
 def test_unknown_routes(client):
     assert client.json("GET", "/api/nope")[0] == 404
     assert client.json("POST", "/api/nope")[0] == 404
