@@ -491,7 +491,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         if self.headers.get("Transfer-Encoding") is not None:
             raise HttpError(HTTPStatus.BAD_REQUEST, "Transfer-Encoding no soportado")
         content_lengths = self.headers.get_all("Content-Length", [])
-        if len(content_lengths) != 1 or not re.fullmatch(r"\\d+", content_lengths[0].strip()):
+        if len(content_lengths) != 1 or not re.fullmatch(r"\d+", content_lengths[0].strip()):
             raise HttpError(HTTPStatus.BAD_REQUEST, "Content-Length inválido")
         length = int(content_lengths[0])
         if length > MAX_BODY_BYTES:
