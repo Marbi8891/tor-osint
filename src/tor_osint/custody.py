@@ -135,7 +135,11 @@ def verify_manifest(manifest_dir: Path) -> VerifyResult:
     for entry in _load_manifest(manifest_path)["entries"]:
         name = entry.get("file")
         digest = entry.get("sha256")
-        if (\n            not isinstance(name, str)\n            or not isinstance(digest, str)\n            or not _SHA256_RE.fullmatch(digest)\n        ):
+        if (
+            not isinstance(name, str)
+            or not isinstance(digest, str)
+            or not _SHA256_RE.fullmatch(digest)
+        ):
             raise ValueError("entrada de manifiesto inválida")
         _artifact_path(manifest_dir, name)
         latest[name] = entry
