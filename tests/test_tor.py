@@ -123,7 +123,6 @@ def test_tor_check_not_tor_and_errors():
     assert not status.is_tor and status.error == "ConnectionError"
 
 
-
 def test_tor_check_closes_response():
     response = FakeResponse(json_data={"IsTor": True, "IP": "203.0.113.9"})
     c, _, _ = client({TOR_CHECK_URL: response})
