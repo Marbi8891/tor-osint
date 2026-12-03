@@ -159,10 +159,16 @@ class TorClient:
         """Consulta el endpoint oficial de The Tor Project para verificar el circuito."""
         self._throttle()
         try:
-            response = self.session.get(TOR_CHECK_URL, timeout=self.config.timeout)
-            response.raise_for_status()
-            data = response.json()
+            with self.session.get(TOR_CHECK_URL, timeout=self.config.timeout) as response:
+                response.raise_for_status()
+                data = response.json()
+                if not isinstance(data, dict):
+                    return TorStatus(is_tor=False, error="InvalidResponse")
+                is_tor = data.get("IsTor")
+                ip = data.get("IP")
+                if not isinstance(is_tor, bool) or (ip is not None and not isinstance(ip, str)):
+                    return TorStatus(is_tor=False, error="InvalidResponse")
+                return TorStatus(is_tor=is_tor, ip=ip)
         except (requests.RequestException, ValueError) as exc:
             log.debug("tor-check: %s", exc)
             return TorStatus(is_tor=False, error=type(exc).__name__)
-        return TorStatus(is_tor=bool(data.get("IsTor")), ip=data.get("IP"))

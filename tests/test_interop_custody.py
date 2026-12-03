@@ -1,11 +1,12 @@
 """STIX 2.1 (validado con la librería oficial de OASIS), MISP y cadena de custodia."""
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 from tor_osint.custody import record_artifact, sha256_file, verify_manifest
-from tor_osint.database import PageRecord, audit_entries, store_page
+from tor_osint.database import PageRecord, audit_entries, connect, store_page
 from tor_osint.dedup import content_hash
 from tor_osint.interop import (
     STIX_UNSUPPORTED,
@@ -142,3 +143,74 @@ def test_verify_errors(tmp_path):
     (tmp_path / "manifest.json").write_text("{roto", encoding="utf-8")
     with pytest.raises(ValueError):
         verify_manifest(tmp_path)
+
+
+def test_verify_rejects_manifest_path_traversal(tmp_path):
+    outside = tmp_path.parent / "outside-evidence.txt"
+    outside.write_text("not evidence", encoding="utf-8")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(
+        json.dumps(
+            {"entries": [{"file": "../outside-evidence.txt", "sha256": sha256_file(outside)}]}
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="ruta de evidencia"):
+        verify_manifest(tmp_path)
+
+
+def test_verify_rejects_absolute_manifest_path(tmp_path):
+    outside = tmp_path.parent / "outside-absolute.txt"
+    outside.write_text("not evidence", encoding="utf-8")
+    (tmp_path / "manifest.json").write_text(
+        json.dumps({"entries": [{"file": str(outside), "sha256": sha256_file(outside)}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="ruta de evidencia"):
+        verify_manifest(tmp_path)
+
+
+def test_verify_rejects_symlink_outside_manifest_dir(tmp_path):
+    outside = tmp_path.parent / "outside-symlink.txt"
+    outside.write_text("not evidence", encoding="utf-8")
+    link = tmp_path / "linked.txt"
+    try:
+        link.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        pytest.skip("el entorno no permite crear enlaces simbólicos")
+    (tmp_path / "manifest.json").write_text(
+        json.dumps({"entries": [{"file": "linked.txt", "sha256": sha256_file(outside)}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="sale del directorio"):
+        verify_manifest(tmp_path)
+
+
+def test_record_artifact_rejects_file_outside_manifest_dir(conn, tmp_path):
+    outside = tmp_path.parent / "outside-record.txt"
+    outside.write_text("outside", encoding="utf-8")
+    with pytest.raises(ValueError, match="dentro del directorio"):
+        record_artifact(conn, outside, "report", manifest_dir=tmp_path)
+
+
+def test_concurrent_artifact_records_are_not_lost(tmp_path):
+    database = tmp_path / "audit.db"
+    bootstrap = connect(database)
+    bootstrap.close()
+
+    def record(index):
+        artifact = tmp_path / f"artifact-{index}.txt"
+        artifact.write_text(f"artifact {index}", encoding="utf-8")
+        conn = connect(database)
+        try:
+            record_artifact(conn, artifact, "test")
+        finally:
+            conn.close()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        list(pool.map(record, range(16)))
+
+    manifest = json.loads((tmp_path / "manifest.json").read_text(encoding="utf-8"))
+    assert len(manifest["entries"]) == 16
+    assert len({entry["file"] for entry in manifest["entries"]}) == 16
+    assert verify_manifest(tmp_path).passed
