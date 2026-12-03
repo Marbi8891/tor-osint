@@ -47,6 +47,15 @@ La comprobación de tipo usa `startswith("application/json")`, por lo que acepta
 
 **Corrección prevista:** analizar el media type exacto ignorando parámetros válidos, exigir `Content-Length` decimal no negativo y mantener el límite máximo. Añadir pruebas de cabeceras inválidas.
 
+### H-05 — La búsqueda por expresiones regulares puede consumir CPU de forma desproporcionada
+
+**Severidad:** Media-baja (entrada local, impacto de disponibilidad)  
+**Componente:** `src/tor_osint/search.py` — `regex_search`
+
+El motor `re` de la biblioteca estándar no permite fijar un tiempo máximo por búsqueda. Algunos patrones con cuantificadores anidados pueden provocar backtracking exponencial sobre textos almacenados. El patrón lo introduce un usuario local, por lo que no se considera una vía remota de ejecución, pero puede bloquear la búsqueda y degradar el servicio local.
+
+**Corrección prevista:** usar un motor compatible con límites temporales, mantener el límite de longitud del patrón y devolver un error controlado cuando se agote el tiempo.
+
 ## Observaciones adicionales
 
 - El cliente Tor desactiva proxies heredados del entorno mediante `trust_env=False`, utiliza `socks5h` y sigue redirecciones manualmente limitadas a destinos onion válidos.
@@ -61,15 +70,18 @@ La comprobación de tipo usa `startswith("application/json")`, por lo que acepta
 - [x] H-01: se limita la verificación a rutas relativas dentro del directorio autorizado; se rechazan rutas absolutas, traversal y symlinks que resuelvan fuera.
 - [x] H-03: actualización del manifiesto serializada dentro del proceso, temporal único y sustitución atómica.
 - [x] H-04: media type JSON exacto, rechazo de longitudes negativas/malformadas, longitudes duplicadas y Transfer-Encoding no soportado.
-- [x] Pruebas añadidas para traversal, rutas absolutas, symlinks, escrituras concurrentes y cabeceras HTTP inválidas.
+- [x] H-05: motor regex con timeout por campo y error controlado si se supera el límite.
+- [x] Pruebas añadidas para traversal, rutas absolutas, symlinks, escrituras concurrentes, cabeceras HTTP inválidas, respuestas Tor malformadas y regex patológicas.
+- [x] Cliente Tor: cierre garantizado de la respuesta de comprobación y validación del esquema JSON devuelto.
 - [ ] Anclaje externo del manifiesto: pendiente de diseño e implementación.
-- [ ] Revisión adicional del cliente Tor, pruebas completas y CI de la rama.
+- [ ] Validación completa de CI y Docker + Tor real en la rama.
 
 ## Plan de trabajo restante para v0.6.0
 
 1. Añadir una exportación/verificación del digest del manifiesto para anclaje externo, manteniendo compatibilidad.
 2. Revisar la lectura limitada del cuerpo HTTP de Tor y reforzar pruebas de descarga.
-3. Ejecutar Ruff, pytest, Docker + Tor y CodeQL; revisar el diff antes de solicitar revisión.
+3. Diseñar el anclaje externo del manifiesto sin confundirlo con una firma local no confiable.
+4. Ejecutar Ruff, pytest, Docker + Tor y CodeQL; revisar el diff antes de solicitar revisión.
 
 ## Criterios de aceptación
 
