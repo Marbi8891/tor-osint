@@ -121,3 +121,19 @@ def test_tor_check_not_tor_and_errors():
     c, _, _ = client({})
     status = c.check_tor()
     assert not status.is_tor and status.error == "ConnectionError"
+
+
+
+def test_tor_check_closes_response():
+    response = FakeResponse(json_data={"IsTor": True, "IP": "203.0.113.9"})
+    c, _, _ = client({TOR_CHECK_URL: response})
+    assert c.check_tor().is_tor is True
+    assert response.closed
+
+
+def test_tor_check_rejects_malformed_payloads():
+    for payload in ([], {"IsTor": "true", "IP": "203.0.113.9"}, {"IsTor": True, "IP": 42}):
+        c, _, _ = client({TOR_CHECK_URL: FakeResponse(json_data=payload)})
+        status = c.check_tor()
+        assert status.is_tor is False
+        assert status.error == "InvalidResponse"
