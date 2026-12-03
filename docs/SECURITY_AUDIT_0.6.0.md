@@ -13,7 +13,7 @@ Revisión estática inicial del cliente Tor, validación de fuentes, crawler, al
 
 ### H-01 — El verificador de evidencias acepta rutas fuera del directorio de resultados
 
-**Severidad:** Alta  
+**Severidad:** Media  
 **Componente:** `src/tor_osint/custody.py` — `verify_manifest`
 
 El verificador concatena `manifest_dir` con el valor `file` del manifiesto sin comprobar que la ruta resuelta permanezca dentro de `manifest_dir`. También acepta rutas absolutas. Un manifiesto manipulado puede hacer que `verify` abra y calcule hashes de ficheros ajenos al directorio de evidencias.
