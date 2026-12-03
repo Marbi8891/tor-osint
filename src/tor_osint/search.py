@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import re
 import sqlite3
+
+import regex as bounded_regex
 from dataclasses import dataclass
 
 MAX_PATTERN_LEN = 1_000
+REGEX_TIMEOUT_SECONDS = 0.05
 # Marcadores de resaltado en los snippets FTS: caracteres de control que no
 # aparecen en el texto extraído; CLI y web los convierten en su formato.
 HL_START, HL_END = "\x02", "\x03"
@@ -77,13 +80,13 @@ def search_fts(conn: sqlite3.Connection, term: str, limit: int = 200) -> list[sq
     ).fetchall()
 
 
-def compile_pattern(pattern: str) -> re.Pattern[str]:
-    """Compila la regex del usuario (insensible a mayúsculas) con límite de longitud."""
+def compile_pattern(pattern: str) -> bounded_regex.Pattern[str]:
+    """Compila la regex del usuario con límite de longitud e implementación con timeout."""
     if len(pattern) > MAX_PATTERN_LEN:
         raise ValueError(f"regex demasiado larga (máx. {MAX_PATTERN_LEN} caracteres)")
     try:
-        return re.compile(pattern, re.IGNORECASE)
-    except re.error as exc:
+        return bounded_regex.compile(pattern, bounded_regex.IGNORECASE)
+    except bounded_regex.error as exc:
         raise ValueError(f"regex inválida: {exc}") from exc
 
 
@@ -94,9 +97,14 @@ def regex_search(conn: sqlite3.Connection, pattern: str, max_matches: int = 20) 
     for row in conn.execute("SELECT id, url, title, text FROM pages ORDER BY id"):
         found: dict[str, None] = {}
         for field_value in (row["title"] or "", row["text"] or ""):
-            for match in expression.finditer(field_value):
-                if match.group(0):  # ignora coincidencias vacías (p. ej. "a*")
-                    found.setdefault(match.group(0))
+            try:
+                for match in expression.finditer(field_value, timeout=REGEX_TIMEOUT_SECONDS):
+                    if match.group(0):  # ignora coincidencias vacías (p. ej. "a*")
+                        found.setdefault(match.group(0))
+            except TimeoutError as exc:
+                raise ValueError(
+                    f"regex excedió el tiempo máximo de {REGEX_TIMEOUT_SECONDS:.2f} segundos"
+                ) from exc
         if found:
             matches = sorted(found)[:max_matches]
             hits.append(RegexHit(row["id"], row["url"], row["title"] or "", matches))
