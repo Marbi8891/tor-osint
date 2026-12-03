@@ -46,7 +46,7 @@ def normalize_indicator(value: str) -> str:
             and all(ch.isalnum() or ch == "-" for ch in label)
             for label in candidate.split(".")
         ):
-            raise PassivePolicyError("dominio o dirección IP inválidos")
+            raise PassivePolicyError("dominio o dirección IP inválidos") from None
         return candidate.encode("idna").decode("ascii")
 
 
