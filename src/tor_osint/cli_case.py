@@ -136,7 +136,8 @@ def register(sub: Any) -> None:
     d = dsub.add_parser("backup", help="copia consistente, también con la web en marcha")
     d.add_argument("file", type=Path)
 
-    p = sub.add_parser("audit", help="registro de auditoría (cadena de custodia)")
+    p = sub.add_parser("audit", help="registro de auditoría")
+    p.add_argument("--network", action="store_true", help="solo consultas externas y Tor")
     p.add_argument("--limit", type=int, default=50)
 
 
@@ -325,7 +326,7 @@ def cmd_tag(args: argparse.Namespace, config: Config) -> int:
 
 def cmd_audit(args: argparse.Namespace, config: Config) -> int:
     with _db(config) as conn:
-        rows = audit_entries(conn, args.limit)
+        rows = audit_entries(conn, args.limit, args.network)
     for row in reversed(rows):
         details = json.loads(row["details_json"])
         summary = " ".join(f"{k}={v}" for k, v in details.items())

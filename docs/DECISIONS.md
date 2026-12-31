@@ -17,11 +17,13 @@ confirma al aprobar la PR.
 
 ## ADR-002 · Consultas externas desactivadas por defecto
 
-- **Fecha:** 2026-12-31 · **Estado:** Aceptada (pendiente de revisión)
+- **Fecha:** 2026-12-31 · **Estado:** **Aprobada por el propietario** el 2026-12-31
 - **Contexto:** hay dos requisitos en tensión: no enviar información de investigaciones a terceros y
   disponer de proveedores con consultas auditables. Toda consulta revela el indicador.
 - **Opciones:** (A) sin conectores; (B) conectores activos; (C) conectores desactivados hasta habilitarlos.
 - **Decisión:** C. Se habilitan por proveedor al arrancar, nunca desde la web, y solo sale el indicador.
+- **Condiciones del propietario:** activación independiente, advertencia de privacidad y registro de actividad
+  ([detalle](PROVIDERS.md)).
 - **Consecuencias:** sin configurar nada, la herramienta trabaja sin red.
 
 ## ADR-003 · Cliente HTTPS con la biblioteca estándar
@@ -59,7 +61,7 @@ confirma al aprobar la PR.
 
 ## ADR-007 · Mantener Tor como modo explícito
 
-- **Fecha:** 2026-12-31 · **Estado:** Decisión del propietario (mantener Tor); diseño pendiente de revisión
+- **Fecha:** 2026-12-31 · **Estado:** **Aprobada por el propietario** el 2026-12-31
 - **Contexto:** el propietario quiere conservar Tor. A la vez, el proyecto pide no contactar con objetivos no
   permitidos y que ningún código eluda la política.
 - **Opciones:** (A) restaurar el crawler como estaba; (B) restaurarlo como origen que hay que habilitar;
@@ -67,5 +69,7 @@ confirma al aprobar la PR.
 - **Decisión:** B. `crawl` y `tor-check` funcionan directamente. En `collect` y en la web, Tor necesita
   `--providers tor`.
 - **Razón:** A dejaba el crawler fuera de la política y de la auditoría. C no permite recopilar fuentes onion.
+- **Condiciones del propietario:** desactivado por defecto, activación explícita en `collect` y en la web, sin
+  conexión directa si Tor falla, y advertencias visibles.
 - **Consecuencias:** la herramienta es pasiva **por defecto**, no siempre. Registrar una fuente onion equivale
   a permitirla de forma expresa. Una redirección a otra onion ya no se sigue.

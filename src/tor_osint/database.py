@@ -373,11 +373,17 @@ def audit(conn: sqlite3.Connection, action: str, **details: Any) -> None:
         )
 
 
-def audit_entries(conn: sqlite3.Connection, limit: int = 100) -> list[sqlite3.Row]:
-    """Últimas entradas del registro de auditoría."""
+def audit_entries(
+    conn: sqlite3.Connection, limit: int = 100, network: bool = False
+) -> list[sqlite3.Row]:
+    """Últimas entradas del registro; con ``network``, solo la actividad externa."""
     return conn.execute(
-        "SELECT id, at, actor, action, details_json FROM audit_log ORDER BY id DESC LIMIT ?",
-        (limit,),
+        """
+        SELECT id, at, actor, action, details_json FROM audit_log
+        WHERE NOT ? OR action LIKE 'provider.%' OR action LIKE 'tor.%'
+        ORDER BY id DESC LIMIT ?
+        """,
+        (network, limit),
     ).fetchall()
 
 

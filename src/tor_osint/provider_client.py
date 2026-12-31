@@ -25,6 +25,7 @@ from . import network_guard
 from .config import USER_AGENT, Config
 from .database import audit
 from .passive_policy import (
+    PROVIDERS,
     PassivePolicyError,
     build_provider_request,
     query_indicator,
@@ -36,6 +37,13 @@ from .passive_policy import (
 log = logging.getLogger(__name__)
 
 HTTPS_PORT = 443
+# Todo lo que se envía además de la URL y de lo que añade la propia conexión (Host, TLS).
+REQUEST_HEADERS = {
+    "User-Agent": USER_AGENT,
+    "Accept": "application/json, application/rdap+json",
+    "Accept-Encoding": "identity",
+    "Connection": "close",
+}
 
 
 class ProviderError(RuntimeError):
@@ -114,7 +122,7 @@ class ProviderClient:
         self.config = config
         self._sleep = sleep
         self._clock = clock
-        self._last: float | None = None
+        self._last: dict[str, float] = {}
         self._lock = threading.Lock()
 
     def query(self, conn: sqlite3.Connection, provider: str, value: str) -> ProviderResponse:
@@ -136,7 +144,7 @@ class ProviderClient:
             audit(conn, "provider.rejected", provider=provider[:40], reason=str(exc))
             raise
         with self._lock:
-            self._throttle()
+            self._throttle(provider)
             audit(conn, "provider.query", provider=provider, indicator=indicator, host=host)
             try:
                 status, body = self._get(host, request.url, request.timeout, indicator)
@@ -163,12 +171,14 @@ class ProviderClient:
         )
         return response
 
-    def _throttle(self) -> None:
-        if self._last is not None:
-            wait = self.config.delay - (self._clock() - self._last)
+    def _throttle(self, provider: str) -> None:
+        """Respeta la pausa de cada proveedor por separado."""
+        if provider in self._last:
+            delay = max(self.config.delay, PROVIDERS[provider].min_delay)
+            wait = delay - (self._clock() - self._last[provider])
             if wait > 0:
                 self._sleep(wait)
-        self._last = self._clock()
+        self._last[provider] = self._clock()
 
     def _get(self, host: str, url: str, timeout: float, indicator: str) -> tuple[int, bytes]:
         deadline = self._clock() + timeout
@@ -176,16 +186,7 @@ class ProviderClient:
         path = parts.path + (f"?{parts.query}" if parts.query else "")
         connection = _PinnedConnection(host, _resolve(host), timeout)
         try:
-            connection.request(
-                "GET",
-                path,
-                headers={
-                    "User-Agent": USER_AGENT,
-                    "Accept": "application/json, application/rdap+json",
-                    "Accept-Encoding": "identity",
-                    "Connection": "close",
-                },
-            )
+            connection.request("GET", path, headers=REQUEST_HEADERS)
             response = connection.getresponse()
             if 300 <= response.status < 400:
                 validate_redirect(response.getheader("Location", ""), indicator)

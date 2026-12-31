@@ -14,7 +14,7 @@ import pytest
 
 from conftest import CRTSH
 from tor_osint import provider_client
-from tor_osint.config import Config
+from tor_osint.config import USER_AGENT, Config
 from tor_osint.database import audit_entries
 from tor_osint.passive_policy import PassivePolicyError
 from tor_osint.provider_client import ProviderClient, ProviderError
@@ -85,6 +85,7 @@ def test_query_sends_only_the_indicator(conn, lab, monkeypatch):
     assert path == "/?q=example.com&output=json"
     assert headers["Host"].split(":")[0] == "crt.sh"
     assert set(headers) == {"Host", "User-Agent", "Accept", "Accept-Encoding", "Connection"}
+    assert headers["User-Agent"] == USER_AGENT and "http" not in USER_AGENT  # no identifica
     actions = [e["action"] for e in audit_entries(conn)]
     assert actions == ["provider.result", "provider.query"]
 
@@ -163,4 +164,4 @@ def test_rate_limit_between_queries(conn, lab):
     limited.query(conn, "crtsh", "example.com")
     now[0] += 1
     limited.query(conn, "crtsh", "example.org")
-    assert waits == [4.0]
+    assert waits == [12.0]  # crt.sh admite 5 consultas por minuto

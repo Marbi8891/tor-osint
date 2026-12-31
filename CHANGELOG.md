@@ -16,6 +16,9 @@ Candidata de lanzamiento. Integra el endurecimiento previsto para la 0.6.0 (PR #
 - Importación de documentos locales (`import`), con versiones comparables.
 - Consultas opcionales a crt.sh, Internet Archive, RDAP y GDELT (`providers`, `query`, `collect`),
   desactivadas por defecto y auditadas.
+- Matriz de privacidad de los proveedores ([PROVIDERS.md](docs/PROVIDERS.md)), aviso antes de cada consulta y
+  aceptación obligatoria en la web.
+- `query --dry-run` y `audit --network`.
 - Registro de fuentes: alta, edición, baja, categoría, fiabilidad, estado e historial.
 - Historial de coincidencias de cada IOC (`related --history`) y filtros por texto, páginas, fechas,
   fuente y etiqueta.
@@ -26,6 +29,8 @@ Candidata de lanzamiento. Integra el endurecimiento previsto para la 0.6.0 (PR #
 - Validación de STIX con `stix2-validator` y de MISP con `pymisp` en los tests.
 
 ### Cambiado
+- El `User-Agent` es `tor-osint/<versión>`, sin direcciones ni datos del autor.
+- Pausa mínima propia de cada proveedor (13 s en crt.sh).
 - **Tor pasa a ser un modo explícito** (ADR-007). `crawl` y `tor-check` se mantienen; en `collect` y en la web
   hay que habilitarlo con `--providers tor`.
 - `crawl` visita las fuentes registradas (`sources add tor …`) en lugar de `data/sources.txt`; cárgalas con

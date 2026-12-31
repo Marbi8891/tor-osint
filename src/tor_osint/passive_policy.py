@@ -76,25 +76,39 @@ class Provider:
     label: str
     hosts: frozenset[str]
     build_url: Callable[[str], str]
+    operator: str
     accepts_terms: bool = False
+    min_delay: float = 5.0  # segundos entre consultas al mismo proveedor
 
 
 # Allowlist cerrada. No añadir proveedores que visiten, escaneen o descarguen el objetivo.
 PROVIDERS: dict[str, Provider] = {
-    "crtsh": Provider("crt.sh (Certificate Transparency)", frozenset({"crt.sh"}), _crtsh_url),
+    "crtsh": Provider(
+        "crt.sh (Certificate Transparency)",
+        frozenset({"crt.sh"}),
+        _crtsh_url,
+        operator="Sectigo",
+        min_delay=13.0,  # límite publicado: 5 consultas por minuto e IP
+    ),
     "internet_archive": Provider(
-        "Internet Archive (índice de capturas)", frozenset({"web.archive.org"}), _archive_url
+        "Internet Archive (índice de capturas)",
+        frozenset({"web.archive.org"}),
+        _archive_url,
+        operator="Internet Archive",
     ),
     "rdap": Provider(
         "RDAP (datos registrales)",
         frozenset(urlsplit(base).hostname or "" for base in RDAP_BASES.values()),
         _rdap_url,
+        operator="el registro del TLD",
     ),
     "gdelt": Provider(
         "GDELT (menciones en prensa)",
         frozenset({"api.gdeltproject.org"}),
         _gdelt_url,
+        operator="GDELT Project",
         accepts_terms=True,
+        min_delay=6.0,
     ),
 }
 PROVIDER_HOSTS: dict[str, frozenset[str]] = {name: p.hosts for name, p in PROVIDERS.items()}
@@ -105,6 +119,15 @@ _PRIVATE_SUFFIXES = frozenset(
 )
 _LABEL_RE = re.compile(r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?")
 _TERM_RE = re.compile(r"[\w][\w .,&'-]{1,78}[\w.]")
+
+
+def privacy_notice(provider: str, value: str) -> str:
+    """Advertencia que se muestra antes de cada consulta externa."""
+    spec = PROVIDERS[provider]
+    return (
+        f"{spec.label}: {spec.operator} recibirá tu IP y el indicador «{value}». "
+        "La consulta no pasa por Tor."
+    )
 
 
 @dataclass(frozen=True)

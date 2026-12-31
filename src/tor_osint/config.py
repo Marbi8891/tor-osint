@@ -10,7 +10,8 @@ from pathlib import Path
 from . import __version__
 from .passive_policy import MAX_TIMEOUT, PROVIDERS
 
-USER_AGENT = f"tor-osint/{__version__} (+https://github.com/Marbi8891/tor-osint)"
+# Sin URL ni datos de contacto: vincularían al investigador con cada consulta.
+USER_AGENT = f"tor-osint/{__version__}"
 
 # Límites duros: ni el entorno ni la CLI pueden superarlos.
 MAX_ALLOWED_BYTES = 20 * 1024 * 1024
@@ -72,7 +73,7 @@ class Config:
 
     providers: frozenset[str] = frozenset()
     timeout: float = 30.0
-    delay: float = 5.0  # GDELT pide un máximo de una consulta cada 5 s
+    delay: float = 5.0  # cada proveedor puede exigir más (Provider.min_delay)
     max_bytes: int = 5 * 1024 * 1024
     max_queries: int = 25
     tor: TorConfig = field(default_factory=TorConfig)

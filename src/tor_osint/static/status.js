@@ -3,6 +3,7 @@
 import { api, code, fmtDate, h, link, toast } from "./core.js";
 
 const netPill = document.getElementById("net-pill");
+const torPill = document.getElementById("tor-pill");
 const collectPill = document.getElementById("collect-pill");
 const alertPill = document.getElementById("alert-pill");
 
@@ -15,6 +16,8 @@ export function setAlertCount(count) {
 /** Muestra si esta sesión puede hacer consultas externas. */
 export function setNetwork(providers) {
   const on = providers.filter((p) => p.enabled);
+  const tor = on.some((p) => p.id === "tor");
+  torPill.hidden = !tor;
   netPill.className = on.length ? "pill warn" : "pill ok";
   netPill.textContent = on.length ? `Red: ${on.length} origen(es)` : "Sin red";
   netPill.title = on.length ? `Consultas externas habilitadas: ${on.map((p) => p.id).join(", ")}` : "Consultas externas desactivadas";
@@ -58,9 +61,10 @@ export async function pollCollect() {
   }
 }
 
+/** Solo se llama después de que el usuario acepte la advertencia de confirmCollect(). */
 export async function startCollect(sourceIds = []) {
   try {
-    const job = await api("/api/collect", { method: "POST", body: { source_ids: sourceIds } });
+    const job = await api("/api/collect", { method: "POST", body: { source_ids: sourceIds, acknowledged: true } });
     toast(`Consultando ${job.total} fuente(s).`);
     updatePill(job);
     listeners.forEach((fn) => fn(job));

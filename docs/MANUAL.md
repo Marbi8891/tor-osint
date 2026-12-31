@@ -117,6 +117,7 @@ tor-osint sources rm 1                               # sus páginas se conservan
 tor-osint import a.html b.txt --source 1
 tor-osint import a.html --source 1 --url https://foro.example/42 --save-raw
 tor-osint providers                                  # catálogo y estado
+tor-osint query crtsh example.com --dry-run          # muestra la petición sin enviarla
 tor-osint --providers crtsh query crtsh example.com  # guarda la fuente y consulta
 tor-osint --providers crtsh,rdap collect             # una consulta por fuente activa
 ```
@@ -187,6 +188,7 @@ Secciones: panel, fuentes (alta, edición, importación y consultas), cambios, c
 IOCs, grafo (con vista de tabla), watchlist, duplicados, exportación con verificación y auditoría, y
 configuración. Los datos salen siempre de la base de datos local.
 
+Antes de cada consulta, la web muestra qué se envía y a quién, y hay que aceptarlo.
 La web no puede habilitar proveedores ni Tor: se hace al arrancar (`tor-osint --providers crtsh,tor web`).
 Desde la web se importan documentos de hasta 10 MB.
 
@@ -253,7 +255,7 @@ gpg --armor --detach-sign results/manifest.json
 gpg --verify results/manifest.json.asc results/manifest.json
 ```
 
-`tor-osint audit` muestra las acciones realizadas. Ese registro está en SQLite y no está encadenado.
+`tor-osint audit` muestra las acciones realizadas; con `--network`, solo las consultas externas y Tor. Ese registro está en SQLite y no está encadenado.
 
 ## Base de datos y recuperación
 

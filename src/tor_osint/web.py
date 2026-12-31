@@ -468,6 +468,10 @@ class WebApp(ResearchApi):
                 HTTPStatus.CONFLICT,
                 "las consultas externas están desactivadas: arranca con --providers",
             )
+        if body.get("acknowledged") is not True:
+            raise HttpError(
+                HTTPStatus.PRECONDITION_REQUIRED, "falta aceptar la advertencia de privacidad"
+            )
         with self.db() as conn:
             if ids:
                 sources = [get_source(conn, i) for i in dict.fromkeys(ids)]
@@ -484,9 +488,10 @@ class WebApp(ResearchApi):
         return self.collect_status()
 
     def _run_collect(self, ids: list[int]) -> None:
-        def progress(index: int, total: int, name: str) -> None:
+        def progress(index: int, total: int, source: sqlite3.Row) -> None:
             with self._job_lock:
-                self.job.current, self.job.total, self.job.current_name = index, total, name
+                self.job.current, self.job.total = index, total
+                self.job.current_name = source["name"]
 
         try:
             with self.db() as conn:

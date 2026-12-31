@@ -154,12 +154,16 @@ export async function renderTimeline(route) {
 
 /* --------------------------------------------------------------- auditoría */
 
-export async function renderAudit() {
-  const data = await api("/api/audit" + qs({ limit: 300 }));
+export async function renderAudit(route) {
+  const network = route.params.get("network") === "1";
+  const data = await api("/api/audit" + qs({ limit: 300, network: network ? "1" : "" }));
   return [
     h("p", {}, link("/export", "← Exportar e informe")),
     h("h1", {}, "Registro de auditoría"),
     h("p", { class: "lead" }, "Consultas a proveedores, importaciones, exportaciones, vigilancias y notas, con fecha y usuario del sistema."),
+    h("div", { class: "segmented filters", role: "group", "aria-label": "Filtro" },
+      h("button", { type: "button", "aria-pressed": String(!network), onclick: () => go("/audit") }, "Todo"),
+      h("button", { type: "button", "aria-pressed": String(network), onclick: () => go("/audit?network=1") }, "Solo actividad externa")),
     table(["Fecha", "Usuario", "Acción", "Detalles"],
       data.items.map((e) => h("tr", {},
         h("td", {}, fmtDate(e.at)),

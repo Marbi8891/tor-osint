@@ -15,7 +15,7 @@ from typing import Any
 
 from .config import TOR
 from .database import audit, utc_now
-from .passive_policy import PROVIDERS, query_indicator
+from .passive_policy import PROVIDERS, privacy_notice, query_indicator
 from .redact import redact
 from .sources import (
     SourceLoadResult,
@@ -220,13 +220,25 @@ def import_legacy_sources(
     return added, parsed
 
 
+def network_notice(source: sqlite3.Row) -> str:
+    """Quién recibirá la conexión, y qué, si se consulta ``source``."""
+    if source["provider"] == TOR:
+        return (
+            f"Tor: el servicio {source['locator']} recibirá una petición. No es pasivo. "
+            "Si Tor falla no se intenta una conexión directa."
+        )
+    return privacy_notice(source["provider"], source["locator"])
+
+
 def provider_catalog(enabled: frozenset[str]) -> list[dict[str, Any]]:
     """Proveedores registrados y si están habilitados en esta ejecución."""
     return [
         {"id": key, "label": p.label, "hosts": sorted(p.hosts), "enabled": key in enabled,
-         "accepts": "término" if p.accepts_terms else "dominio"}
+         "accepts": "término" if p.accepts_terms else "dominio",
+         "receives": f"{p.operator}: tu IP y el indicador"}
         for key, p in PROVIDERS.items()
     ] + [
         {"id": TOR, "label": "Tor (contacta con el servicio onion)", "hosts": ["*.onion"],
-         "enabled": TOR in enabled, "accepts": "URL .onion"}
+         "enabled": TOR in enabled, "accepts": "URL .onion",
+         "receives": "El servicio onion: tu petición, sin tu IP"}
     ]  # fmt: skip

@@ -274,3 +274,33 @@ def test_crawl_reports_failures(run, tor):
     code, out = run("crawl", "--url", ONION)
     assert code == 1 and "ConnectionError" in out
     assert "tor.error" in run("audit")[1]
+
+
+# --- advertencias y simulación -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["crtsh", "internet_archive", "rdap", "gdelt"])
+def test_dry_run_shows_the_request_without_sending_it(run, provider, name):
+    code, out = run("query", name, "example.com", "--dry-run")
+    assert code == 0 and "no se ha enviado nada" in out
+    assert "GET https://" in out and "recibirá tu IP" in out and "NO habilitado" in out
+    assert provider["calls"] == [] and "Fuentes: 0" in run("sources")[1]
+
+
+def test_every_external_query_is_preceded_by_a_warning(run, provider, tor):
+    _, out = run("--providers", "crtsh", "query", "crtsh", "example.com")
+    assert out.index("[AVISO]") < out.index("nueva") and "Sectigo recibirá tu IP" in out
+    _, out = run("crawl", "--url", ONION)
+    assert "No es pasivo" in out and "no se intenta una conexión directa" in out
+    run("tor-check")
+    _, out = run("audit", "--network")
+    assert "provider.query" in out and "tor.query" in out and "tor.check" in out
+    assert "source.add" not in out
+
+
+def test_each_provider_is_enabled_independently(run, provider):
+    run("sources", "add", "crtsh", "example.com")
+    run("sources", "add", "gdelt", "acme corp")
+    provider["data"]["api.gdeltproject.org"] = {}
+    run("--providers", "gdelt", "collect")
+    assert len(provider["calls"]) == 1 and "gdelt" in provider["calls"][0]

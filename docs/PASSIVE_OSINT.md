@@ -38,6 +38,8 @@ No se usa `rdap.org` porque responde con redirecciones, que aquí están prohibi
 Añadir un proveedor exige editar `passive_policy.py` y confirmar que la consulta no hace que visite,
 escanee ni resuelva el objetivo.
 
+Qué recibe cada uno: [matriz de proveedores](PROVIDERS.md).
+
 ## Controles
 
 | Control | Dónde | Prueba |
@@ -57,6 +59,8 @@ escanee ni resuelva el objetivo.
 | Solo fuentes registradas, sin seguir enlaces | `collect.py` | `test_crawl_visits_only_registered_sources_once` |
 | Redirecciones a otro servicio, rechazadas | `tor.py` | `test_rejects_redirect_to_an_unregistered_onion` |
 | Nombre `.onion` resuelto dentro de Tor | `tor.py` | `test_installed_crawl_goes_through_socks_with_the_guard_active` |
+| Si Tor falla no hay conexión directa | `tor.py` | `test_tor_failure_never_falls_back_to_a_direct_connection` |
+| Advertencia antes de cada consulta | `cli_sources.py`, `web.py` | `test_every_external_query_is_preceded_by_a_warning`, `test_collect_requires_accepting_the_privacy_warning` |
 | El contenedor `crawl` solo sale por Tor | `docker-compose.yml` | trabajo «Docker + Tor real» del CI |
 
 ## Límites

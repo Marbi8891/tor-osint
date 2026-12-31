@@ -71,7 +71,7 @@ def proxy_address(config: TorConfig) -> tuple[str, int]:
 
 
 def build_session(address: str, port: int) -> requests.Session:
-    """Crea una sesión requests enrutada por Tor con User-Agent identificable."""
+    """Crea una sesión requests enrutada por Tor con el User-Agent de la herramienta."""
     proxy = f"socks5h://{f'[{address}]' if ':' in address else address}:{port}"
     session = requests.Session()
     session.proxies.update({"http": proxy, "https": proxy})
@@ -140,7 +140,10 @@ class TorClient:
             except requests.RequestException as exc:
                 log.error("Error de conexión con %s: %s", current, type(exc).__name__)
                 log.debug("Detalle: %s", exc)
-                result.error = f"error de conexión: {type(exc).__name__}"
+                result.error = (
+                    f"error de conexión por Tor: {type(exc).__name__} "
+                    "(no se intenta una conexión directa)"
+                )
                 return result
 
             with response:

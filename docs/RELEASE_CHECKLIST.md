@@ -22,7 +22,7 @@ Versión en la rama: `1.0.0rc1`. No se ha creado ninguna etiqueta ni release.
 
 ## Bloqueos para publicar 1.0.0
 
-- [ ] El propietario aprueba ADR-007 (Tor como modo explícito) y ADR-002 (consultas desactivadas por defecto).
+- [x] El propietario aprueba ADR-007 (Tor como modo explícito) y ADR-002 (consultas desactivadas por defecto).
 - [ ] Una consulta real por proveedor, con un dominio propio:
   `tor-osint --providers crtsh query crtsh tu-dominio.com` (y `rdap`, `internet_archive`, `gdelt`).
 - [ ] Revisión de la PR por una segunda persona.

@@ -7,12 +7,18 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .collect import CollectSummary, StoreResult, collect_all, import_document
 from .config import MAX_ALLOWED_BYTES, ORIGINS, TOR, Config
-from .database import connect
-from .passive_policy import PROVIDERS, query_indicator
-from .provider_client import ProviderClient
+from .database import audit, connect
+from .passive_policy import (
+    PROVIDERS,
+    build_provider_request,
+    privacy_notice,
+    query_indicator,
+)
+from .provider_client import REQUEST_HEADERS, ProviderClient
 from .registry import (
     RELIABILITY,
     STATUSES,
@@ -20,6 +26,7 @@ from .registry import (
     get_source,
     import_legacy_sources,
     list_sources,
+    network_notice,
     provider_catalog,
     remove_source,
     source_history,
@@ -77,6 +84,9 @@ def register(sub: Any) -> None:
     p = sub.add_parser("query", help="consulta un proveedor habilitado y guarda el resultado")
     p.add_argument("provider", choices=PROVIDERS)
     p.add_argument("indicator", help="dominio público (o término, en gdelt)")
+    p.add_argument(
+        "--dry-run", action="store_true", help="muestra la petición exacta sin enviar nada"
+    )
 
     net = argparse.ArgumentParser(add_help=False)
     group = net.add_argument_group("red / Tor")
@@ -112,7 +122,8 @@ def cmd_providers(_args: argparse.Namespace, config: Config) -> int:
         state = "HABILITADO" if item["enabled"] else "desactivado"
         print(f"{item['id']:<17} {state:<12} {item['accepts']:<8} {item['label']}")
         print(f"{'':<17} {', '.join(item['hosts'])}")
-    print("\nAl consultar, el proveedor conoce tu IP y el indicador. No se le envía nada más.")
+        print(f"{'':<17} Recibe → {item['receives']}")
+    print("\nAl consultar, el proveedor conoce tu IP y el indicador. Detalle: docs/PROVIDERS.md")
     print("Tor contacta con el propio servicio onion: no es una consulta pasiva.")
     return 0
 
@@ -200,8 +211,28 @@ def cmd_import(args: argparse.Namespace, config: Config) -> int:
     return 1 if failed else 0
 
 
+def _warn(_index: int, _total: int, source: sqlite3.Row) -> None:
+    """Advertencia visible justo antes de cada conexión."""
+    print(f"[AVISO] {network_notice(source)}", flush=True)
+
+
+def _dry_run(provider: str, indicator: str, config: Config) -> int:
+    request = build_provider_request(provider, indicator, config.timeout)
+    state = "habilitado" if provider in config.providers else "NO habilitado"
+    print("Simulación: no se ha enviado nada, ni siquiera una consulta DNS.\n")
+    print(f"GET {request.url}")
+    print(f"Host: {urlsplit(request.url).hostname}")
+    for name, value in REQUEST_HEADERS.items():
+        print(f"{name}: {value}")
+    print(f"\n[AVISO] {privacy_notice(provider, indicator)}")
+    print(f"Estado del proveedor en esta ejecución: {state}")
+    return 0
+
+
 def cmd_query(args: argparse.Namespace, config: Config) -> int:
     indicator = query_indicator(args.provider, args.indicator)
+    if args.dry_run:
+        return _dry_run(args.provider, indicator, config)
     with _db(config) as conn:
         row = conn.execute(
             "SELECT id FROM sources WHERE provider = ? AND locator = ?", (args.provider, indicator)
@@ -212,11 +243,14 @@ def cmd_query(args: argparse.Namespace, config: Config) -> int:
         source_id = (
             row["id"] if row else add_source(conn, "provider", indicator, provider=args.provider)
         )
-        summary = collect_all(conn, ProviderClient(config), [source_id])
+        summary = collect_all(conn, ProviderClient(config), [source_id], _warn)
     return _print_summary(summary)
 
 
 def cmd_tor_check(args: argparse.Namespace, config: Config) -> int:
+    print("[AVISO] Se contactará con check.torproject.org a través de Tor.", flush=True)
+    with _db(config) as conn:
+        audit(conn, "tor.check", host="check.torproject.org")
     status = TorClient(config.tor).check_tor()
     if status.error:
         print(f"[!] No se pudo comprobar Tor vía {config.tor.socks}: {status.error}")
@@ -243,7 +277,7 @@ def cmd_crawl(args: argparse.Namespace, config: Config) -> int:
                 (TOR, normalize_onion_url(url)),
             ).fetchone()
             ids.append(row["id"] if row else add_source(conn, "provider", url, provider=TOR))
-        summary = collect_all(conn, client, ids, raw_dir=raw_dir)
+        summary = collect_all(conn, client, ids, _warn, raw_dir)
     if not summary.stored and not summary.failed:
         print("No hay fuentes Tor activas. Añade una: tor-osint sources add tor http://….onion/")
         return 1
@@ -253,7 +287,7 @@ def cmd_crawl(args: argparse.Namespace, config: Config) -> int:
 def cmd_collect(args: argparse.Namespace, config: Config) -> int:
     raw_dir = config.raw_dir if args.save_raw else None
     with _db(config) as conn:
-        summary = collect_all(conn, ProviderClient(config), args.source, raw_dir=raw_dir)
+        summary = collect_all(conn, ProviderClient(config), args.source, _warn, raw_dir)
     if not summary.stored and not summary.failed:
         print("No hay fuentes activas para los orígenes habilitados: tor-osint sources")
         return 0

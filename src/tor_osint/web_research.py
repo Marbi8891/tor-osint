@@ -289,7 +289,8 @@ class ResearchApi:
     def audit_log(self, query: Query) -> dict[str, Any]:
         """Últimas entradas del registro de auditoría."""
         with self.db() as conn:
-            rows = audit_entries(conn, _qint(query, "limit", 100, 1, 1000))
+            limit = _qint(query, "limit", 100, 1, 1000)
+            rows = audit_entries(conn, limit, _q(query, "network") == "1")
         items = []
         for row in rows:
             item = dict(row)

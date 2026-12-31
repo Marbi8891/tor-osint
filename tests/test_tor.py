@@ -1,3 +1,4 @@
+import os
 import socketserver
 import subprocess
 import sys
@@ -203,3 +204,34 @@ def test_installed_crawl_goes_through_socks_with_the_guard_active(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_tor_failure_never_falls_back_to_a_direct_connection(tmp_path):
+    """Con Tor caído, el único destino que intenta el proceso es el proxy local."""
+    code = (
+        "import socket, sys\n"
+        "seen = []\n"
+        "def hook(event, args):\n"
+        "    if event in ('socket.connect', 'socket.sendto'):\n"
+        "        seen.append(args[1][:2])\n"
+        "    elif event == 'socket.getaddrinfo':\n"
+        "        seen.append(('dns', args[0]))\n"
+        "sys.addaudithook(hook)\n"
+        "from tor_osint import cli\n"
+        "try:\n"
+        "    cli.run()\n"
+        "except SystemExit as exc:\n"
+        "    print('SALIDA', exc.code, sorted(set(seen)))\n"
+    )
+    with socketserver.TCPServer(("127.0.0.1", 0), None) as free:
+        port = free.server_address[1]  # queda cerrado al salir del bloque
+    env = {**os.environ, "NO_PROXY": "*", "no_proxy": "*", "HTTP_PROXY": "http://127.0.0.1:1"}
+    command = [sys.executable, "-c", code, "--data-dir", str(tmp_path / "d")]
+    command += ["crawl", "--url", A, "--socks", f"127.0.0.1:{port}"]
+    result = subprocess.run(
+        command, capture_output=True, text=True, timeout=60, env=env, check=False
+    )
+    assert "no se intenta una conexión directa" in result.stdout, result.stderr
+    destinations = result.stdout.split("SALIDA 1 ")[1]
+    assert ".onion" not in destinations
+    assert eval(destinations) == [("127.0.0.1", port), ("dns", "127.0.0.1")]  # noqa: S307

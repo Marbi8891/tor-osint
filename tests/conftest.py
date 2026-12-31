@@ -76,7 +76,7 @@ def provider(monkeypatch):
         return 200, json.dumps(data).encode()
 
     monkeypatch.setattr(ProviderClient, "_get", fake_get)
-    monkeypatch.setattr(ProviderClient, "_throttle", lambda self: None)
+    monkeypatch.setattr(ProviderClient, "_throttle", lambda self, provider: None)
     return state
 
 

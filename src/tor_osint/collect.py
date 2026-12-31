@@ -248,7 +248,7 @@ def collect_all(
     conn: sqlite3.Connection,
     client: ProviderClient,
     source_ids: list[int] | None = None,
-    on_progress: Callable[[int, int, str], None] | None = None,
+    on_progress: Callable[[int, int, sqlite3.Row], None] | None = None,
     raw_dir: Path | None = None,
 ) -> CollectSummary:
     """Consulta una vez cada fuente ``provider`` activa (o las indicadas), sin recursión."""
@@ -264,7 +264,7 @@ def collect_all(
     tor: TorClient | None = None
     for index, source in enumerate(selected, start=1):
         if on_progress:
-            on_progress(index, len(selected), source["name"])
+            on_progress(index, len(selected), source)
         try:
             if tor is None and source["provider"] == TOR and TOR in client.config.providers:
                 tor = TorClient(client.config.tor)  # uno por ejecución: comparte la pausa

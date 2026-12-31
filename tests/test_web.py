@@ -83,7 +83,7 @@ class Client:
         return self.json("POST", "/api/import", body)
 
     def collect_and_wait(self, body=None):
-        status, _ = self.json("POST", "/api/collect", body or {})
+        status, _ = self.json("POST", "/api/collect", {"acknowledged": True, **(body or {})})
         assert status == 202
         for _ in range(200):
             _, job = self.json("GET", "/api/collect")
@@ -308,7 +308,7 @@ def test_source_management(client):
     assert client.json("POST", "/api/sources", {"locator": 5})[0] == 400
     assert client.json("POST", "/api/sources/update", {"id": sid, "status": "paused"})[0] == 200
     assert client.json("POST", "/api/sources/update", {"id": "1", "status": "paused"})[0] == 400
-    assert client.json("POST", "/api/collect", {})[0] == 400  # nada activo
+    assert client.json("POST", "/api/collect", {"acknowledged": True})[0] == 400  # nada activo
     _, data = client.json("GET", "/api/sources")
     assert data["items"][0]["status"] == "paused"
     assert [p["id"] for p in data["providers"] if p["enabled"]] == ["crtsh"]
@@ -323,7 +323,18 @@ def test_collect_runs_saved_queries(client, provider):
     assert job["state"] == "done" and job["new"] == 1 and job["failed"] == []
     assert provider["calls"] == ["https://crt.sh/?q=example.com&output=json"]
     assert client.json("POST", "/api/collect", {"source_ids": "1"})[0] == 400
-    assert client.json("POST", "/api/collect", {"source_ids": [99]})[0] == 400
+    assert client.json("POST", "/api/collect", {"source_ids": [99], "acknowledged": True})[0] == 400
+
+
+def test_collect_requires_accepting_the_privacy_warning(client, provider):
+    client.json("POST", "/api/sources", {"provider": "crtsh", "locator": "example.com"})
+    for body in ({}, {"acknowledged": "true"}, {"acknowledged": 1}):
+        status, data = client.json("POST", "/api/collect", body)
+        assert status == 428 and "privacidad" in data["error"]
+    assert provider["calls"] == []
+    client.collect_and_wait()
+    _, log = client.json("GET", "/api/audit?network=1")
+    assert {e["action"] for e in log["items"]} == {"provider.query", "provider.result"}
 
 
 def test_collect_is_refused_without_enabled_providers(tmp_path, provider):

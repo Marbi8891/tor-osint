@@ -88,7 +88,19 @@ function importForm(sources) {
     h("p", { class: "muted flush-bottom" }, "Se analiza en local, sin ejecutar nada. Importar otra vez la misma dirección crea una versión comparable."));
 }
 
-function sourceRow(s, enabled) {
+/** Advertencia de privacidad: qué sale y quién lo recibe. Sin aceptarla no hay consulta. */
+function confirmCollect(sources, providers) {
+  const labels = new Map(providers.map((p) => [p.id, p]));
+  const lines = sources.slice(0, 10).map((s) => `• ${s.locator}\n   → ${labels.get(s.provider).receives}`);
+  if (sources.length > 10) lines.push(`… y ${sources.length - 10} más`);
+  const tor = sources.some((s) => s.provider === "tor");
+  const note = tor ? "\n\nTor contacta con el propio servicio: no es pasivo. Si Tor falla, no se intenta una conexión directa." : "";
+  if (window.confirm(`Se enviarán ${sources.length} consulta(s) externas:\n\n${lines.join("\n")}${note}\n\n¿Continuar?`)) {
+    startCollect(sources.map((s) => s.id));
+  }
+}
+
+function sourceRow(s, enabled, providers) {
   const edit = (key, map) => h("select", {
     "aria-label": `${key === "status" ? "Estado" : "Fiabilidad"} de ${s.name}`, class: "compact",
     onchange: async (ev) => { if (!await post("/api/sources/update", { id: s.id, [key]: ev.target.value }, "Fuente actualizada")) rerender(); },
@@ -109,7 +121,7 @@ function sourceRow(s, enabled) {
     h("td", { class: "num" }, link(`/iocs?source=${s.id}`, String(s.pages))),
     h("td", { class: "hide-sm" }, s.last_run_at ? [fmtDate(s.last_run_at), h("br"), h("span", { class: "muted" }, s.last_result)] : "—"),
     h("td", {}, h("div", { class: "row" },
-      s.provider ? h("button", { type: "button", class: "small", disabled: !enabled.has(s.provider) || s.status === "retired", title: enabled.has(s.provider) ? null : "Origen no habilitado", onclick: () => startCollect([s.id]) }, "Consultar") : null,
+      s.provider ? h("button", { type: "button", class: "small", disabled: !enabled.has(s.provider) || s.status === "retired", title: enabled.has(s.provider) ? null : "Origen no habilitado", onclick: () => confirmCollect([s], providers) }, "Consultar") : null,
       h("button", { type: "button", class: "small secondary", onclick: rename }, "Renombrar"),
       h("button", { type: "button", class: "small secondary", onclick: remove }, "Eliminar"))));
 }
@@ -122,11 +134,14 @@ export async function renderSources() {
     h("h1", {}, "Fuentes"),
     h("p", { class: "lead" }, "Origen de cada evidencia: documentos que importas tú, consultas a proveedores registrados o servicios onion que añades tú."),
     enabled.size ? null : h("p", { class: "notice" }, "Las consultas externas están desactivadas. ", link("/settings", "Cómo habilitarlas")),
+    enabled.size ? h("div", { class: "notice", role: "note" }, h("strong", {}, "Consultas externas habilitadas en esta sesión:"),
+      h("ul", {}, data.providers.filter((p) => p.enabled).map((p) => h("li", {}, `${p.label}. Recibe → ${p.receives}.`))),
+      link("/audit?network=1", "Ver actividad externa")) : null,
     h("div", { class: "grid-2" }, addForm(data.providers), importForm(data.items.filter((s) => s.kind === "reference"))),
     h("div", { class: "row spread" }, h("h2", {}, `Fuentes registradas (${data.items.length})`),
-      h("button", { type: "button", disabled: !runnable.length, onclick: () => startCollect([]) }, `Consultar activas (${runnable.length})`)),
+      h("button", { type: "button", disabled: !runnable.length, onclick: () => confirmCollect(runnable, data.providers) }, `Consultar activas (${runnable.length})`)),
     table(["Fuente", "Tipo", "Fiabilidad", "Estado", { label: "Páginas", num: true }, { label: "Última recopilación", cls: "hide-sm" }, "Acciones"],
-      data.items.map((s) => sourceRow(s, enabled)), "Todavía no hay fuentes. Añade una arriba para empezar."),
+      data.items.map((s) => sourceRow(s, enabled, data.providers)), "Todavía no hay fuentes. Añade una arriba para empezar."),
     enabled.size ? h("div", { style: "margin-top:16px" }, collectPanel()) : null,
   ];
 }
