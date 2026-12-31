@@ -208,7 +208,7 @@ label.check { display: flex; gap: 8px; align-items: flex-start; }
 
 .muted { color: var(--muted); }
 .empty { color: var(--muted); padding: 16px; text-align: center; }
-.notice { padding: 12px 14px; border-radius: 8px; background: var(--warn-soft); color: var(--warn); }
+.notice { margin-bottom: 16px; padding: 12px 14px; border-radius: 8px; background: var(--warn-soft); color: var(--warn); }
 .error { padding: 12px 14px; border-radius: 8px; background: var(--bad-soft); color: var(--bad); }
 .tag {
   display: inline-block;
