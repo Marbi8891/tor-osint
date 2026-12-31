@@ -16,6 +16,7 @@ from typing import Any
 
 from .dedup import simhash
 from .ioc import Ioc
+from .sources import is_valid_onion_url
 
 log = logging.getLogger(__name__)
 
@@ -130,7 +131,8 @@ CREATE TABLE IF NOT EXISTS cve_info (
     imported_at TEXT NOT NULL
 );
 
--- v4: registro de fuentes. 'provider' = consulta guardada (proveedor + indicador);
+-- v4: registro de fuentes. 'provider' = consulta guardada (proveedor + indicador, o
+-- 'tor' + URL onion);
 -- 'reference' = origen de documentos importados a mano: nunca se contacta.
 CREATE TABLE IF NOT EXISTS sources (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -251,23 +253,32 @@ def _migrate(conn: sqlite3.Connection, previous: int) -> None:
             "UPDATE pages SET simhash = ? WHERE id = ?", (simhash(row["text"] or ""), row["id"])
         )
 
-    # v4: las fuentes antiguas pasan a referencias retiradas; se reconstruye el historial.
+    # v4: las fuentes antiguas pasan al registro, en pausa: migrar no debe reactivar visitas.
+    # Después se reconstruye el historial de coincidencias.
     now = utc_now()
-    conn.execute(
-        """
-        INSERT OR IGNORE INTO sources (kind, name, locator, category, status, created_at,
-                                       updated_at)
-        SELECT 'reference', source, source, 'heredada', 'retired', MIN(fetched_at), ?
-        FROM pages WHERE source_id IS NULL GROUP BY source
-        """,
-        (now,),
-    )
-    conn.execute(
-        """
-        UPDATE pages SET source_id = (SELECT id FROM sources WHERE name = pages.source)
-        WHERE source_id IS NULL
-        """
-    )
+    for row in conn.execute(
+        "SELECT source, MIN(fetched_at) AS since FROM pages WHERE source_id IS NULL GROUP BY source"
+    ).fetchall():
+        onion = is_valid_onion_url(row["source"])
+        cur = conn.execute(
+            """
+            INSERT INTO sources (kind, name, provider, locator, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "provider" if onion else "reference",
+                row["source"],
+                "tor" if onion else None,
+                row["source"],
+                "paused" if onion else "retired",
+                row["since"],
+                now,
+            ),
+        )
+        conn.execute(
+            "UPDATE pages SET source_id = ? WHERE source_id IS NULL AND source = ?",
+            (cur.lastrowid, row["source"]),
+        )
     for row in conn.execute(
         "SELECT id, page_id, fetched_at, iocs_json FROM snapshots WHERE iocs_json IS NOT NULL"
     ).fetchall():

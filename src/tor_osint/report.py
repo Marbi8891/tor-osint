@@ -206,7 +206,11 @@ def build_report(conn: sqlite3.Connection, generated_at: str | None = None) -> s
         [
             [
                 _e(s["name"]),
-                _e(PROVIDERS[s["provider"]].label if s["provider"] in PROVIDERS else "referencia"),
+                _e(
+                    PROVIDERS[s["provider"]].label
+                    if s["provider"] in PROVIDERS
+                    else s["provider"] or "referencia"
+                ),
                 f"<code>{_e(s['locator'])}</code>",
                 _e(s["category"] or "—"),
                 _e(f"{s['reliability']} ({RELIABILITY[s['reliability']]})"),

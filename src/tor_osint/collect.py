@@ -1,6 +1,6 @@
-"""Entrada de contenido: documentos importados y respuestas de proveedores registrados.
+"""Entrada de contenido: documentos importados, proveedores registrados y fuentes onion.
 
-Ambos caminos comparten el mismo proceso: parseo → redacción de secretos → IOCs y hash →
+Todos los caminos comparten el mismo proceso: parseo → redacción de secretos → IOCs y hash →
 SQLite → watchlist. El orden importa: ningún secreto llega a la base de datos.
 """
 
@@ -15,9 +15,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import MAX_ALLOWED_BYTES
+from .config import MAX_ALLOWED_BYTES, TOR
 from .connectors import render
-from .database import PageRecord, latest_snapshot_for_url, store_page
+from .database import PageRecord, audit, latest_snapshot_for_url, store_page
 from .dedup import content_hash
 from .fsutil import write_atomic
 from .ioc import extract_iocs
@@ -26,6 +26,7 @@ from .passive_policy import PassivePolicyError
 from .provider_client import ProviderClient, ProviderError
 from .redact import redact
 from .registry import get_source, list_sources, record_run
+from .tor import TorClient
 from .watch import scan_page
 
 log = logging.getLogger(__name__)
@@ -151,6 +152,7 @@ def collect_source(
     client: ProviderClient,
     source_id: int,
     raw_dir: Path | None = None,
+    tor: TorClient | None = None,
 ) -> StoreResult:
     """Ejecuta la consulta guardada de una fuente ``provider`` y guarda la versión obtenida."""
     source = get_source(conn, source_id)
@@ -158,6 +160,8 @@ def collect_source(
         raise ValueError("una referencia no se consulta: importa sus documentos")
     if source["status"] == "retired":
         raise ValueError("la fuente está retirada")
+    if source["provider"] == TOR:
+        return _collect_onion(conn, client, source, raw_dir, tor)
     try:
         response = client.query(conn, source["provider"], source["locator"])
         title, text = render(response)
@@ -185,6 +189,61 @@ def collect_source(
     return result
 
 
+def _collect_onion(
+    conn: sqlite3.Connection,
+    client: ProviderClient,
+    source: sqlite3.Row,
+    raw_dir: Path | None,
+    tor: TorClient | None,
+) -> StoreResult:
+    """Visita por Tor una fuente onion registrada: una petición, sin seguir enlaces."""
+    if TOR not in client.config.providers:
+        reason = "el origen Tor no está habilitado: usa 'crawl' o --providers tor"
+        audit(conn, "tor.rejected", source_id=source["id"], reason=reason)
+        raise PassivePolicyError(reason)
+    audit(conn, "tor.query", source_id=source["id"], url=source["locator"])
+    try:
+        result = (tor or TorClient(client.config.tor)).fetch(source["locator"])
+        if not result.ok or not result.content:
+            raise ProviderError(result.error or "respuesta vacía")
+    except (ProviderError, OSError, ValueError) as exc:
+        reason = str(exc) or type(exc).__name__
+        audit(conn, "tor.error", source_id=source["id"], reason=reason)
+        record_run(conn, source["id"], f"error: {reason}")
+        raise ProviderError(reason) from exc
+    parsed = parse_content(result.final_url, result.content, result.content_type, result.encoding)
+    title, text = redact(parsed.title), redact(parsed.text)
+    links = [redact(link) for link in parsed.links]
+    digest = hashlib.sha256(result.content).hexdigest()
+    if raw_dir is not None:
+        save_raw(raw_dir, result.content)
+    stored = _store(
+        conn,
+        PageRecord(
+            url=result.final_url,
+            source=source["name"],
+            source_id=source["id"],
+            status=result.status,
+            title=title,
+            text=text,
+            content_hash=content_hash(text),
+            links=links,
+            iocs=extract_iocs(f"{title}\n{text}", links),
+            raw_sha256=digest,
+        ),
+    )
+    record_run(
+        conn, source["id"], "ok", page_id=stored.page_id, sha256=digest, truncated=result.truncated
+    )
+    return stored
+
+
+def runnable_sources(conn: sqlite3.Connection, enabled: frozenset[str]) -> list[sqlite3.Row]:
+    """Fuentes activas que se pueden consultar; si no hay nada habilitado, todas las activas."""
+    active = [s for s in list_sources(conn, "active") if s["kind"] == "provider"]
+    return [s for s in active if s["provider"] in enabled] if enabled else active
+
+
 def collect_all(
     conn: sqlite3.Connection,
     client: ProviderClient,
@@ -196,14 +255,20 @@ def collect_all(
     if source_ids:
         sources = [get_source(conn, i) for i in dict.fromkeys(source_ids)]
     else:
-        sources = [s for s in list_sources(conn, "active") if s["kind"] == "provider"]
-    summary = CollectSummary(skipped=max(0, len(sources) - client.config.max_queries))
-    selected = sources[: client.config.max_queries]
+        sources = runnable_sources(conn, client.config.providers)
+    # Cada origen tiene su propio límite: TOR_OSINT_MAX_QUERIES y TOR_MAX_URLS.
+    onion = [s for s in sources if s["provider"] == TOR]
+    other = [s for s in sources if s["provider"] != TOR]
+    selected = other[: client.config.max_queries] + onion[: client.config.tor.max_urls]
+    summary = CollectSummary(skipped=len(sources) - len(selected))
+    tor: TorClient | None = None
     for index, source in enumerate(selected, start=1):
         if on_progress:
             on_progress(index, len(selected), source["name"])
         try:
-            summary.stored.append(collect_source(conn, client, source["id"], raw_dir))
+            if tor is None and source["provider"] == TOR and TOR in client.config.providers:
+                tor = TorClient(client.config.tor)  # uno por ejecución: comparte la pausa
+            summary.stored.append(collect_source(conn, client, source["id"], raw_dir, tor))
         except (ProviderError, ValueError, sqlite3.Error, OSError) as exc:
             log.debug("%s: %s", source["name"], exc)
             summary.failed.append((source["name"], str(exc) or type(exc).__name__))

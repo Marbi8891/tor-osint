@@ -25,7 +25,7 @@ Los hallazgos marcados con ✔ se reprodujeron ejecutando código antes de corre
 
 | Componente | Estado inicial | Problema | Prioridad | Acción |
 |---|---|---|---|---|
-| Arquitectura pasiva | Incompleta | ✔ Ningún módulo usaba la política; el crawler conectaba con los objetivos | Crítica | Crawler retirado; cliente único, barrera de proceso y test de arquitectura |
+| Arquitectura pasiva | Incompleta | ✔ Ningún módulo usaba la política; el crawler conectaba con los objetivos | Crítica | Tor como modo explícito sobre fuentes registradas (ADR-007); dos clientes, barrera de proceso y test de arquitectura |
 | Política de red | Defectuosa | ✔ Aceptaba cualquier ruta del host, incluida `web.archive.org/save/` | Crítica | La política construye la URL y exige igualdad exacta |
 | Extracción de IOC y redacción | Funcional | ✔ Coste cuadrático: 11 s con 40 KB | Alta | Análisis por tramos, coste lineal |
 | Exportadores | Funcional | ✔ Seguían enlaces simbólicos y sobrescribían ficheros ajenos | Alta | Escritura atómica que sustituye el enlace |
@@ -40,8 +40,8 @@ Los hallazgos marcados con ✔ se reprodujeron ejecutando código antes de corre
 | Fuentes | Incompleta | Solo alta en un fichero de texto; sin edición, baja, estado ni historial | Media | Registro en base de datos |
 | STIX 2.1 | Funcional | ✔ Tácticas exportadas como técnicas; identificadores nuevos en cada exportación | Media | Tácticas omitidas, identificadores estables |
 | MISP | Sin validar | No se había comprobado con la biblioteca oficial | Media | Test con `pymisp` |
-| Docker | Funcional | Servicio Tor heredado; contenedores con salida general; dependencias sin fijar; sin healthcheck en la web | Media | Servicio retirado, redes sin salida, hashes, healthcheck |
-| CI | Funcional | Dependía de la red Tor real | Media | Pruebas sin red externa y comprobación de aislamiento |
+| Docker | Funcional | Servicio Tor heredado; contenedores con salida general; dependencias sin fijar; sin healthcheck en la web | Media | Tor en un perfil aparte con red interna, redes sin salida, hashes, healthcheck |
+| CI | Funcional | La prueba de Docker dependía de la red Tor real | Media | Trabajo de Docker sin red externa; el de Tor real, aparte |
 | Informe y grafo | Funcional | Una consulta SQL por indicador | Baja | Una consulta por sección |
 | Regex del usuario | Funcional | Límite de 50 ms por campo, ajustado para textos de 2 MB | Baja | 2 s por campo y 15 s en total |
 | Accesibilidad | Parcial | Sin títulos por vista ni enlace de salto; tablas no accesibles por teclado | Baja | Corregido; axe sin violaciones WCAG A/AA |

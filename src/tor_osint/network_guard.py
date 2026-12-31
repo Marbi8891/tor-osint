@@ -1,4 +1,4 @@
-"""Barrera de salida del proceso: ninguna conexión ni consulta DNS fuera de ``ProviderClient``.
+"""Barrera de salida del proceso: solo conectan ``ProviderClient`` y ``TorClient``.
 
 Usa los eventos de auditoría del intérprete (``sys.addaudithook``), así que cubre también a
 las dependencias. No es un cortafuegos: una extensión nativa que llame directamente al
@@ -24,14 +24,14 @@ _installed = False
 
 
 @contextmanager
-def allow(destination: str) -> Iterator[None]:
-    """Autoriza ``destination`` (host para DNS, IP para conectar) solo en este hilo y bloque."""
-    previous = getattr(_allowed, "destination", None)
-    _allowed.destination = destination
+def allow(*destinations: str) -> Iterator[None]:
+    """Autoriza ``destinations`` (host para DNS, IP para conectar) solo en este hilo y bloque."""
+    previous = getattr(_allowed, "destinations", ())
+    _allowed.destinations = destinations
     try:
         yield
     finally:
-        _allowed.destination = previous
+        _allowed.destinations = previous
 
 
 def _hook(event: str, args: tuple) -> None:
@@ -46,7 +46,7 @@ def _hook(event: str, args: tuple) -> None:
         return
     if isinstance(destination, bytes):
         destination = destination.decode("ascii", "replace")
-    if destination is None or destination != getattr(_allowed, "destination", None):
+    if destination is None or destination not in getattr(_allowed, "destinations", ()):
         raise PassivePolicyError(f"conexión de red no autorizada bloqueada ({event})")
 
 

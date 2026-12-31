@@ -5,6 +5,9 @@
 #   docker compose logs web                   # muestra el enlace con la clave de sesión
 #   docker compose run --rm cli sources       # cualquier comando local, sin red
 #   docker compose run --rm query query crtsh example.com   # consulta externa explícita
+#   docker compose up -d --build --wait tor   # Tor; el primer arranque tarda minutos
+#   docker compose run --rm crawl tor-check
+#   docker compose run --rm crawl crawl       # visita las fuentes onion registradas
 #
 # El puerto web se publica SOLO en el 127.0.0.1 del anfitrión.
 
@@ -54,7 +57,7 @@ services:
     profiles: [cli]
     network_mode: none
 
-  # Único servicio con salida a Internet. La aplicación solo conecta con los proveedores
+  # Consultas a proveedores: único servicio de la aplicación con salida a Internet. La aplicación solo conecta con los proveedores
   # registrados; Docker no filtra por destino (ver docs/PASSIVE_OSINT.md).
   query:
     <<: *app
@@ -63,6 +66,28 @@ services:
       TOR_OSINT_PROVIDERS: "${TOR_OSINT_PROVIDERS:-crtsh,internet_archive,rdap,gdelt}"
     networks: [salida]
 
+  # Visitas a fuentes onion. Su única red es interna: solo puede salir a través de Tor.
+  crawl:
+    <<: *app
+    profiles: [tor]
+    environment:
+      TOR_SOCKS: tor:9050
+    depends_on:
+      tor:
+        condition: service_healthy
+    networks: [tornet]
+
+  # Cliente Tor. El puerto SOCKS no se publica en el anfitrión.
+  tor:
+    build: ./docker/tor
+    profiles: [tor]
+    restart: unless-stopped
+    networks: [tornet, salida]
+    volumes:
+      - tor-data:/var/lib/tor
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
 networks:
   # Sin enmascaramiento (NAT), los contenedores no reciben respuesta de Internet, pero el
   # puerto publicado en loopback sigue funcionando. "internal: true" impediría publicarlo.
@@ -70,3 +95,8 @@ networks:
     driver_opts:
       com.docker.network.bridge.enable_ip_masquerade: "false"
   salida: {}
+  tornet:
+    internal: true
+
+volumes:
+  tor-data: {}

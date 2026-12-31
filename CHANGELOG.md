@@ -9,10 +9,8 @@ Candidata de lanzamiento. Integra el endurecimiento previsto para la 0.6.0 (PR #
 (PR #9). Guía: [actualizar desde la 0.5](docs/MANUAL.md#actualizar-desde-la-05).
 
 ### Eliminado
-- **Cliente Tor, crawler, `tor-check`, servicio `tor` de Docker y opciones `TOR_*`.** Contactar con una
-  fuente no es investigación pasiva, y su presencia permitía eludir la política (ADR-001).
-- `sources --discovered` y su botón «Añadir»: facilitaban convertir enlaces en destinos.
-- Dependencia `requests[socks]`.
+- `sources --discovered` y su botón «Añadir»: facilitaban convertir enlaces en destinos. Los enlaces siguen en
+  `iocs --type onion`.
 
 ### Añadido
 - Importación de documentos locales (`import`), con versiones comparables.
@@ -28,6 +26,11 @@ Candidata de lanzamiento. Integra el endurecimiento previsto para la 0.6.0 (PR #
 - Validación de STIX con `stix2-validator` y de MISP con `pymisp` en los tests.
 
 ### Cambiado
+- **Tor pasa a ser un modo explícito** (ADR-007). `crawl` y `tor-check` se mantienen; en `collect` y en la web
+  hay que habilitarlo con `--providers tor`.
+- `crawl` visita las fuentes registradas (`sources add tor …`) en lugar de `data/sources.txt`; cárgalas con
+  `sources import-list`. Las redirecciones a otro servicio onion se rechazan.
+- En Docker, `crawl` tiene su propio servicio, cuya única salida es Tor.
 - La interfaz web exige una clave de sesión, incluida en el enlace que imprime `tor-osint web`.
 - Las exportaciones desde la web son POST.
 - Retirar una vigilancia conserva sus alertas en el historial.

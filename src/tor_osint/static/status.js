@@ -16,7 +16,7 @@ export function setAlertCount(count) {
 export function setNetwork(providers) {
   const on = providers.filter((p) => p.enabled);
   netPill.className = on.length ? "pill warn" : "pill ok";
-  netPill.textContent = on.length ? `Red: ${on.length} proveedor(es)` : "Sin red";
+  netPill.textContent = on.length ? `Red: ${on.length} origen(es)` : "Sin red";
   netPill.title = on.length ? `Consultas externas habilitadas: ${on.map((p) => p.id).join(", ")}` : "Consultas externas desactivadas";
 }
 

@@ -10,10 +10,11 @@ import sys
 import webbrowser
 from collections.abc import Sequence
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
 from . import __version__, cli_case, cli_sources, network_guard
-from .config import Config, ConfigError, load_config, parse_providers
+from .config import Config, ConfigError, TorConfig, load_config, parse_providers
 from .custody import save_artifact
 from .database import connect, has_fts, ioc_history, ioc_type_counts, ioc_values, pages_for_ioc
 from .dedup import DEFAULT_NEAR_DISTANCE, find_duplicates, find_near_duplicates
@@ -32,6 +33,9 @@ ejemplos:
   tor-osint import captura.html --source 1 --url https://foro.example/hilo/42
   tor-osint providers
   tor-osint --providers crtsh query crtsh example.com
+  tor-osint sources add tor http://<id-v3>.onion/
+  tor-osint tor-check
+  tor-osint crawl
   tor-osint search "empresa"
   tor-osint iocs --type domain --match acme --min-pages 2
   tor-osint related CVE-2024-1234 --history
@@ -40,9 +44,10 @@ ejemplos:
   tor-osint verify --anchor <sha256>
   tor-osint web --open
 
-Sin --providers ni TOR_OSINT_PROVIDERS no hay ninguna conexión de red.
+Solo crawl, tor-check y los orígenes de --providers o TOR_OSINT_PROVIDERS usan la red.
 Variables: TOR_OSINT_PROVIDERS, TOR_OSINT_TIMEOUT, TOR_OSINT_DELAY, TOR_OSINT_MAX_BYTES,
-TOR_OSINT_MAX_QUERIES (las opciones de la CLI tienen prioridad sobre el entorno).
+TOR_OSINT_MAX_QUERIES; Tor: TOR_SOCKS, TOR_TIMEOUT, TOR_DELAY, TOR_MAX_BYTES, TOR_MAX_URLS
+(las opciones de la CLI tienen prioridad sobre el entorno).
 """
 
 
@@ -52,7 +57,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="tor-osint",
         description=(
             "Plataforma local de investigación OSINT pasiva: importa documentos, consulta solo "
-            "proveedores registrados que habilites y nunca contacta con los objetivos."
+            "proveedores registrados que habilites y, si lo pides, visita por Tor las fuentes "
+            "onion que hayas registrado."
         ),
         epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -159,6 +165,15 @@ def setup_logging(verbosity: int) -> None:
     logging.basicConfig(level=level, format="[%(levelname)s] %(message)s", stream=sys.stderr)
 
 
+def tor_overrides(args: argparse.Namespace) -> TorConfig:
+    """Opciones de red de ``crawl`` y ``tor-check`` sobre las variables ``TOR_*``."""
+    options = {
+        name: getattr(args, name, None)
+        for name in ("socks", "timeout", "delay", "max_bytes", "max_urls")
+    }
+    return replace(load_config().tor, **{k: v for k, v in options.items() if v is not None})
+
+
 def make_config(args: argparse.Namespace) -> Config:
     """Combina entorno y opciones de la CLI (la CLI tiene prioridad)."""
     return load_config().with_overrides(
@@ -166,6 +181,7 @@ def make_config(args: argparse.Namespace) -> Config:
         data_dir=args.data_dir,
         results_dir=args.results_dir,
         db_path=args.db,
+        tor=tor_overrides(args),
     )
 
 

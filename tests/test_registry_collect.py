@@ -132,11 +132,12 @@ def test_collect_failures_are_recorded(conn, provider):
     assert get_source(conn, sid)["last_result"].startswith("error: estructura")
 
 
-def test_legacy_list_becomes_references(conn):
+def test_legacy_list_becomes_tor_sources(conn):
     onion = f"http://{make_onion('l')}.onion/"
     added, parsed = import_legacy_sources(conn, ["# x", onion, "http://example.com/"])
     assert added == 1 and len(parsed.rejected) == 1
-    assert list_sources(conn)[0]["kind"] == "reference"
+    source = list_sources(conn)[0]
+    assert (source["provider"], source["locator"]) == ("tor", onion)
     assert import_legacy_sources(conn, [onion])[0] == 0
 
 

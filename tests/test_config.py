@@ -36,6 +36,10 @@ def test_env_overrides():
         {"TOR_OSINT_DELAY": "nan"},
         {"TOR_OSINT_MAX_BYTES": "999999999999"},
         {"TOR_OSINT_MAX_QUERIES": "0"},
+        {"TOR_SOCKS": "sin-puerto"},
+        {"TOR_TIMEOUT": "0"},
+        {"TOR_DELAY": "0"},
+        {"TOR_MAX_BYTES": "999999999999"},
     ],
 )
 def test_invalid_env_rejected(env):
@@ -43,9 +47,16 @@ def test_invalid_env_rejected(env):
         load_config(env)
 
 
-def test_legacy_variables_are_ignored_with_warning(caplog):
-    assert load_config({"TOR_SOCKS": "127.0.0.1:9050"}) == load_config({})
-    assert "TOR_SOCKS" in caplog.text
+def test_tor_settings_come_from_tor_variables():
+    env = {
+        "TOR_SOCKS": "127.0.0.1:9150",
+        "TOR_TIMEOUT": "90",
+        "TOR_DELAY": "3",
+        "TOR_MAX_URLS": "7",
+    }
+    tor = load_config(env).tor
+    assert (tor.socks, tor.timeout, tor.delay, tor.max_urls) == ("127.0.0.1:9150", 90, 3, 7)
+    assert load_config(env).providers == frozenset()  # configurarlo no lo habilita
 
 
 def test_cli_overrides_ignore_none_and_validate():

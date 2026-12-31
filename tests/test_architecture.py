@@ -1,4 +1,4 @@
-"""La garantía pasiva es estructural: solo un módulo puede abrir conexiones."""
+"""La garantía pasiva es estructural: solo dos módulos pueden abrir conexiones."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ NETWORK_MODULES = {
 # web.py necesita socket.AF_INET6 y network_guard los nombres de familia; ninguno conecta.
 ALLOWED = {
     "provider_client.py": {"socket", "ssl", "http.client"},
+    "tor.py": {"socket", "requests"},
     "network_guard.py": {"socket"},
     "web.py": {"socket"},
 }
@@ -33,15 +34,15 @@ def _imports(path: Path) -> set[str]:
     return names
 
 
-def test_only_provider_client_imports_network_modules():
+def test_only_the_two_clients_import_network_modules():
     for path in SRC.glob("*.py"):
         found = _imports(path) & NETWORK_MODULES
         assert found <= ALLOWED.get(path.name, set()), f"{path.name} importa {found}"
 
 
-def test_only_provider_client_opens_sockets():
+def test_only_the_two_clients_open_sockets():
     for path in SRC.glob("*.py"):
-        if path.name == "provider_client.py":
+        if path.name in ("provider_client.py", "tor.py"):
             continue
         for node in ast.walk(ast.parse(path.read_text("utf-8"))):
             if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
@@ -52,11 +53,10 @@ def test_only_provider_client_opens_sockets():
                 }, f"{path.name}: {dotted}"  # fmt: skip
 
 
-def test_legacy_tor_code_is_gone():
-    names = {p.name for p in SRC.glob("*.py")}
-    assert not names & {"tor.py", "crawler.py"}
-    text = "".join(p.read_text("utf-8") for p in SRC.glob("*.py")).lower()
-    assert "socks5" not in text and "9050" not in text
+def test_only_the_collection_pipeline_uses_the_tor_client():
+    """El resto de módulos no puede visitar un servicio onion por su cuenta."""
+    users = {p.name for p in SRC.glob("*.py") if ".tor import" in "\n" + p.read_text("utf-8")}
+    assert users == {"collect.py", "cli_sources.py"}
 
 
 def run_isolated(code: str) -> subprocess.CompletedProcess[str]:

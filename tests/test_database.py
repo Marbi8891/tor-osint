@@ -5,6 +5,7 @@ import time
 
 import pytest
 
+from conftest import make_onion
 from tor_osint import database
 from tor_osint.database import (
     SCHEMA_VERSION,
@@ -172,3 +173,18 @@ def test_integrity_check_reports_broken_foreign_keys(conn):
         "INSERT INTO alerts (watch_id, page_id, content_hash, created_at) VALUES (9, 9, 'h', 'x')"
     )
     assert any("alerts" in problem for problem in check_integrity(conn))
+
+
+def test_migrated_onion_sources_are_kept_but_paused(tmp_path):
+    """Actualizar no debe provocar visitas: el investigador las reactiva."""
+    path, onion = tmp_path / "r.db", f"http://{make_onion('m')}.onion/"
+    old = sqlite3.connect(path)
+    old.executescript(OLD_SCHEMA)
+    old.execute("UPDATE pages SET url = ?, source = ?", (onion, onion))
+    old.commit()
+    old.close()
+    conn = connect(path)
+    row = conn.execute("SELECT provider, locator, status FROM sources").fetchone()
+    assert tuple(row) == ("tor", onion, "paused")
+    assert conn.execute("SELECT source_id FROM pages").fetchone()[0] == 1
+    conn.close()

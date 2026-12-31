@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .collect import CollectSummary, StoreResult, collect_all, import_document
-from .config import MAX_ALLOWED_BYTES, Config
+from .config import MAX_ALLOWED_BYTES, ORIGINS, TOR, Config
 from .database import connect
 from .passive_policy import PROVIDERS, query_indicator
 from .provider_client import ProviderClient
@@ -25,6 +25,8 @@ from .registry import (
     source_history,
     update_source,
 )
+from .sources import is_valid_onion_url, normalize_onion_url
+from .tor import TorClient
 
 
 def _db(config: Config) -> closing[sqlite3.Connection]:
@@ -41,9 +43,11 @@ def register(sub: Any) -> None:
     s.add_argument("--status", choices=STATUSES)
     s = ssub.add_parser("add", help="da de alta una fuente (no realiza ninguna conexión)")
     s.add_argument(
-        "type", choices=[*PROVIDERS, "reference"], help="proveedor, o 'reference' para documentos"
+        "type",
+        choices=[*ORIGINS, "reference"],
+        help="proveedor, 'tor' para una URL .onion o 'reference' para documentos",
     )
-    s.add_argument("locator", help="dominio o término a consultar; origen si es una referencia")
+    s.add_argument("locator", help="dominio, término o URL .onion; origen si es una referencia")
     s.add_argument("--name")
     s.add_argument("--category", help="clasificación libre (foro, prensa, registro…)")
     s.add_argument("--reliability", default="F", choices=RELIABILITY, help="escala Admiralty")
@@ -57,7 +61,7 @@ def register(sub: Any) -> None:
     s.add_argument("source_id", type=int)
     s = ssub.add_parser("history", help="historial de una fuente")
     s.add_argument("source_id", type=int)
-    s = ssub.add_parser("import-list", help="registra un sources.txt antiguo como referencias")
+    s = ssub.add_parser("import-list", help="registra un sources.txt como fuentes Tor")
     s.add_argument("file", type=Path)
 
     p = sub.add_parser("import", help="importa documentos capturados por ti (sin red)")
@@ -74,7 +78,31 @@ def register(sub: Any) -> None:
     p.add_argument("provider", choices=PROVIDERS)
     p.add_argument("indicator", help="dominio público (o término, en gdelt)")
 
-    p = sub.add_parser("collect", help="consulta una vez cada fuente de proveedor activa")
+    net = argparse.ArgumentParser(add_help=False)
+    group = net.add_argument_group("red / Tor")
+    group.add_argument("--socks", help="proxy SOCKS local de Tor host:puerto (TOR_SOCKS)")
+    group.add_argument("--timeout", type=int, help="segundos por petición (TOR_TIMEOUT)")
+    group.add_argument("--delay", type=float, help="segundos entre peticiones (TOR_DELAY)")
+    group.add_argument("--max-bytes", type=int, help="tamaño máximo de respuesta (TOR_MAX_BYTES)")
+
+    p = sub.add_parser("tor-check", parents=[net], help="comprueba que el tráfico sale por Tor")
+    p.add_argument("--show-ip", action="store_true", help="muestra la IP de salida de Tor")
+
+    p = sub.add_parser(
+        "crawl",
+        parents=[net],
+        help="visita por Tor las fuentes onion activas, una vez",
+    )
+    p.add_argument(
+        "--url",
+        action="append",
+        metavar="URL",
+        help="solo esta URL .onion, y la registra",
+    )
+    p.add_argument("--max-urls", type=int, help="máximo de fuentes por ejecución (TOR_MAX_URLS)")
+    p.add_argument("--save-raw", action="store_true", help="guarda el original SIN redactar")
+
+    p = sub.add_parser("collect", help="consulta una vez cada fuente activa habilitada")
     p.add_argument("--source", type=int, action="append", metavar="ID", help="solo esta fuente")
     p.add_argument("--save-raw", action="store_true", help="guarda la respuesta original")
 
@@ -85,6 +113,7 @@ def cmd_providers(_args: argparse.Namespace, config: Config) -> int:
         print(f"{item['id']:<17} {state:<12} {item['accepts']:<8} {item['label']}")
         print(f"{'':<17} {', '.join(item['hosts'])}")
     print("\nAl consultar, el proveedor conoce tu IP y el indicador. No se le envía nada más.")
+    print("Tor contacta con el propio servicio onion: no es una consulta pasiva.")
     return 0
 
 
@@ -121,7 +150,7 @@ def cmd_sources(args: argparse.Namespace, config: Config) -> int:
             added, parsed = import_legacy_sources(conn, lines)
             for lineno, _ in parsed.rejected:
                 print(f"[x] línea {lineno}: no es una URL .onion válida")
-            print(f"[+] Referencias añadidas: {added}. No se visitan.")
+            print(f"[+] Fuentes Tor añadidas: {added}. Visítalas con: tor-osint crawl")
         else:
             rows = list_sources(conn, getattr(args, "status", None))
             for row in rows:
@@ -187,12 +216,46 @@ def cmd_query(args: argparse.Namespace, config: Config) -> int:
     return _print_summary(summary)
 
 
+def cmd_tor_check(args: argparse.Namespace, config: Config) -> int:
+    status = TorClient(config.tor).check_tor()
+    if status.error:
+        print(f"[!] No se pudo comprobar Tor vía {config.tor.socks}: {status.error}")
+        print("[i] Comprueba el servicio: sudo systemctl status tor")
+        return 1
+    print(f"[+] IsTor: {status.is_tor}")
+    if args.show_ip:
+        print(f"[+] IP de salida: {status.ip}")
+    return 0 if status.is_tor else 1
+
+
+def cmd_crawl(args: argparse.Namespace, config: Config) -> int:
+    # Escribir "crawl" ya es la habilitación explícita, solo para Tor y solo en esta ejecución.
+    client = ProviderClient(config.with_overrides(providers=frozenset({TOR})))
+    raw_dir = config.raw_dir if args.save_raw else None
+    with _db(config) as conn:
+        ids = []
+        for url in args.url or []:
+            if not is_valid_onion_url(url):
+                raise ValueError(f"URL .onion no válida: {url[:200]}")
+        for url in args.url or []:
+            row = conn.execute(
+                "SELECT id FROM sources WHERE provider = ? AND locator = ?",
+                (TOR, normalize_onion_url(url)),
+            ).fetchone()
+            ids.append(row["id"] if row else add_source(conn, "provider", url, provider=TOR))
+        summary = collect_all(conn, client, ids, raw_dir=raw_dir)
+    if not summary.stored and not summary.failed:
+        print("No hay fuentes Tor activas. Añade una: tor-osint sources add tor http://….onion/")
+        return 1
+    return _print_summary(summary)
+
+
 def cmd_collect(args: argparse.Namespace, config: Config) -> int:
     raw_dir = config.raw_dir if args.save_raw else None
     with _db(config) as conn:
         summary = collect_all(conn, ProviderClient(config), args.source, raw_dir=raw_dir)
     if not summary.stored and not summary.failed:
-        print("No hay fuentes de proveedor activas. Añade una: tor-osint sources add crtsh …")
+        print("No hay fuentes activas para los orígenes habilitados: tor-osint sources")
         return 0
     return _print_summary(summary)
 
@@ -203,7 +266,7 @@ def _print_summary(summary: CollectSummary) -> int:
     for name, reason in summary.failed:
         print(f"[!] {name}: {reason}")
     if summary.skipped:
-        print(f"[i] {summary.skipped} fuentes omitidas por TOR_OSINT_MAX_QUERIES")
+        print(f"[i] {summary.skipped} fuentes omitidas por el límite de la ejecución")
     print(f"\nGuardadas: {len(summary.stored)} · Fallidas: {len(summary.failed)}")
     return 1 if summary.failed else 0
 
@@ -214,4 +277,6 @@ COMMANDS = {
     "import": cmd_import,
     "query": cmd_query,
     "collect": cmd_collect,
+    "crawl": cmd_crawl,
+    "tor-check": cmd_tor_check,
 }

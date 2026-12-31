@@ -38,7 +38,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from . import __version__
 from .changes import recent_changes
-from .collect import StoreResult, collect_all, import_document
+from .collect import StoreResult, collect_all, import_document, runnable_sources
 from .config import Config
 from .custody import save_artifact
 from .database import (
@@ -265,6 +265,7 @@ class WebApp(ResearchApi):
             "delay": config.delay,
             "max_bytes": config.max_bytes,
             "max_queries": config.max_queries,
+            "tor": asdict(config.tor),
         }
 
     def pages(self, query: dict[str, list[str]]) -> dict[str, Any]:
@@ -471,16 +472,14 @@ class WebApp(ResearchApi):
             if ids:
                 sources = [get_source(conn, i) for i in dict.fromkeys(ids)]
             else:
-                sources = list_sources(conn, "active")
+                sources = runnable_sources(conn, self.config.providers)
         total = sum(s["kind"] == "provider" for s in sources)
         if not total:
             raise HttpError(HTTPStatus.BAD_REQUEST, "no hay consultas activas")
         with self._job_lock:
             if self.job.state == "running":
                 raise HttpError(HTTPStatus.CONFLICT, "ya hay una recopilación en curso")
-            self.job = CollectJob(
-                state="running", started_at=utc_now(), total=min(total, self.config.max_queries)
-            )
+            self.job = CollectJob(state="running", started_at=utc_now(), total=total)
         threading.Thread(target=self._run_collect, args=(ids,), daemon=True).start()
         return self.collect_status()
 

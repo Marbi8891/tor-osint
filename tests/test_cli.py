@@ -6,7 +6,8 @@ import pytest
 
 from conftest import CRTSH, make_onion
 from tor_osint import cli
-from tor_osint.config import LEGACY_VARS
+from tor_osint.tor import TOR_CHECK_URL, TorClient
+from torlab import FakeResponse, FakeSession
 
 PAGE = b"""<title>Empresa ACME</title><p>Vulnerable a CVE-2024-1234 desde 8.8.8.8,
 contacto sec@example.com. <a href="http://example.net/">x</a></p>"""
@@ -18,7 +19,7 @@ def run(tmp_path, monkeypatch, provider, capsys):
     monkeypatch.chdir(tmp_path)
     for name in ("a.html", "b.html"):
         (tmp_path / name).write_bytes(PAGE)
-    for var in (*LEGACY_VARS, "TOR_OSINT_PROVIDERS", "TOR_OSINT_DELAY"):
+    for var in ("TOR_OSINT_PROVIDERS", "TOR_OSINT_DELAY"):
         monkeypatch.delenv(var, raising=False)
 
     def _run(*argv):
@@ -91,7 +92,7 @@ def test_sources_commands(run, tmp_path):
     assert "Fuentes: 0" in run("sources", "list", "--status", "active")[1]
     (tmp_path / "old.txt").write_text(f"http://{make_onion('d')}.onion/\nhttp://x/\n")
     _, out = run("sources", "import-list", "old.txt")
-    assert "Referencias añadidas: 1" in out and "línea 2" in out
+    assert "Fuentes Tor añadidas: 1" in out and "línea 2" in out
     assert run("sources", "rm", "1")[0] == 0
     assert "Eventos: 3" in run("sources", "history", "1")[1]
 
@@ -205,3 +206,71 @@ def test_database_backup_and_check(seeded, tmp_path):
     assert run("db", "backup", "copias/r.db")[0] == 2  # nunca sobrescribe
     code, out = run("--db", "copias/r.db", "search", "acme")
     assert code == 0 and "Resultados: 2" in out
+
+
+# --- Tor ------------------------------------------------------------------------------------
+
+ONION = f"http://{make_onion('cli-a')}.onion/"
+LINKED = f"http://{make_onion('cli-linked')}.onion/"
+
+
+@pytest.fixture
+def tor(monkeypatch):
+    """Sustituye la sesión HTTP; el resto del cliente Tor es el real."""
+    body = PAGE + f'<a href="{LINKED}">x</a>'.encode()
+    session = FakeSession(
+        {
+            ONION: FakeResponse(body=body),
+            TOR_CHECK_URL: FakeResponse(json_data={"IsTor": True, "IP": "203.0.113.7"}),
+        }
+    )
+    original = TorClient.__init__
+
+    def fake_init(self, config, **_):
+        original(self, config, session=session, sleep=lambda s: None)
+
+    monkeypatch.setattr(TorClient, "__init__", fake_init)
+    return session
+
+
+def test_tor_check_hides_ip_by_default(run, tor):
+    code, out = run("tor-check")
+    assert code == 0 and "IsTor: True" in out and "203.0.113.7" not in out
+    assert "203.0.113.7" in run("tor-check", "--show-ip")[1]
+
+
+def test_crawl_visits_only_registered_sources_once(run, tor):
+    code, out = run("crawl")
+    assert code == 1 and "No hay fuentes Tor" in out and tor.calls == []
+    run("sources", "add", "tor", ONION)
+    assert tor.calls == []  # dar de alta no visita
+    code, out = run("crawl")
+    assert code == 0 and "nueva" in out
+    assert [url for url, _ in tor.calls] == [ONION]  # el enlace encontrado no se visita
+    assert LINKED in run("iocs", "--type", "onion")[1]
+    tor.routes[ONION] = FakeResponse(body=PAGE.replace(b"ACME", b"ACME nueva"))
+    assert "cambios: título" in run("crawl")[1]
+    assert "tor.query" in run("audit")[1]
+
+
+def test_crawl_url_registers_the_source(run, tor):
+    assert run("crawl", "--url", "http://example.com/")[0] == 2
+    assert run("crawl", "--url", ONION)[0] == 0
+    assert run("crawl", "--url", ONION)[0] == 0
+    assert "Fuentes: 1" in run("sources")[1]
+
+
+def test_collect_does_not_use_tor_unless_enabled(run, tor):
+    run("sources", "add", "tor", ONION)
+    code, out = run("collect")
+    assert code == 1 and "no está habilitado" in out
+    assert "No hay fuentes activas" in run("--providers", "crtsh", "collect")[1]
+    assert tor.calls == []
+    assert run("--providers", "tor", "collect")[0] == 0 and len(tor.calls) == 1
+
+
+def test_crawl_reports_failures(run, tor):
+    tor.routes.clear()
+    code, out = run("crawl", "--url", ONION)
+    assert code == 1 and "ConnectionError" in out
+    assert "tor.error" in run("audit")[1]

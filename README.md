@@ -5,8 +5,8 @@
 <h1 align="center">tor-osint</h1>
 
 <p align="center">
-  <strong>Plataforma local de investigación OSINT pasiva.</strong><br>
-  Importa, versiona, correlaciona y documenta, con evidencias verificables. Nunca contacta con los objetivos.
+  <strong>Plataforma local de investigación OSINT, pasiva por defecto.</strong><br>
+  Importa, versiona, correlaciona y documenta, con evidencias verificables. Por Tor, visita solo las fuentes onion que tú registras.
 </p>
 
 <p align="center">
@@ -24,10 +24,11 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-> **English.** tor-osint is a local, strictly passive OSINT platform. You import documents you captured
-> yourself or, if you opt in, query four registered providers of already-published data. It extracts and
-> correlates indicators, tracks changes over time and produces tamper-evident evidence. It never connects
-> to investigated targets, does not crawl Tor and does not execute remote content.
+> **English.** tor-osint is a local OSINT platform, passive by default. You import documents you captured
+> yourself, optionally query four registered providers of already-published data and, only when you ask for
+> it, visit through Tor the onion sources you registered. It extracts and correlates indicators, tracks
+> changes and produces tamper-evident evidence. It does not discover onion services, follow links or
+> execute remote content.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/panel-dark.webp">
@@ -35,16 +36,16 @@
 </picture>
 
 > [!IMPORTANT]
-> **Desde la versión 1.0, tor-osint ya no se conecta a la red Tor.** El cliente Tor y el crawler de la
-> 0.5 se han retirado: contactar con una fuente no es investigación pasiva. El nombre se mantiene
-> porque la herramienta sigue extrayendo y correlacionando direcciones onion como indicadores.
-> Tus datos se migran solos: [actualizar desde la 0.5](docs/MANUAL.md#actualizar-desde-la-05).
+> **Visitar una fuente onion no es pasivo:** el servicio recibe tu petición, aunque Tor oculte tu IP. Por eso
+> Tor está desactivado en `collect` y en la web hasta que lo habilitas, y solo actúa sobre fuentes que hayas
+> registrado. Una petición por fuente, sin descubrir servicios ni seguir enlaces.
 
 ## Qué hace
 
 | | |
 |---|---|
 | **Entrada pasiva** | Documentos HTML o de texto que importas tú, y consultas opcionales a crt.sh, Internet Archive (índice), RDAP y GDELT. |
+| **Tor, a petición** | `crawl` visita las fuentes onion registradas por `socks5h`, con límites de tamaño, tiempo y frecuencia. |
 | **13 tipos de IOC** | Emails, dominios, URLs, IPv4, MD5, SHA-1, SHA-256, CVE, onion, Bitcoin, Ethereum, MITRE ATT&CK y huellas PGP. |
 | **Fuentes** | Alta, edición, baja, categoría, fiabilidad (escala Admiralty), estado e historial. |
 | **Cambios** | Cada captura es una versión: diff por palabras, cambios de indicadores y cronología. |
@@ -53,15 +54,15 @@
 | **Exportación** | JSON, CSV, STIX 2.1 y MISP (validados con `stix2`, `stix2-validator` y `pymisp`) e informe HTML. |
 | **Evidencias** | Manifiesto SHA-256 encadenado y ancla externa para detectar manipulaciones. |
 
-## Por qué es pasiva
+## Control de la red
 
 No es una promesa de la documentación; hay cinco controles, con pruebas:
 
-1. **Sin red por defecto.** Las consultas externas se habilitan una a una al arrancar.
+1. **Sin red por defecto.** Los proveedores y Tor se habilitan uno a uno; `crawl` lo hace solo para esa ejecución.
 2. **La política construye la URL.** Para cada proveedor e indicador solo existe una URL válida.
-3. **Un único módulo abre conexiones.** Un test falla si otro importa un módulo de red.
+3. **Solo dos módulos abren conexiones:** el cliente de proveedores y el de Tor. Un test falla si otro lo intenta.
 4. **Barrera de proceso.** El comando instalado bloquea cualquier otra conexión o consulta DNS.
-5. **Contenedores sin salida.** En Docker, la web y la CLI no llegan a Internet.
+5. **Contenedores aislados.** En Docker, la web y la CLI no llegan a Internet, y `crawl` solo sale por Tor.
 
 Los límites de cada control están en [Modelo pasivo](docs/PASSIVE_OSINT.md).
 
@@ -93,12 +94,21 @@ docker compose up -d --build
 docker compose logs web        # copia el enlace con la clave de sesión
 ```
 
+**Tor** (solo para `crawl`; en Docker va incluido)
+
+```bash
+sudo apt install -y tor && sudo systemctl enable --now tor
+tor-osint tor-check
+```
+
 ## Un flujo típico
 
 ```bash
 tor-osint sources add reference "Foro X" --category foro --reliability C
 tor-osint watch add term "acme"
 tor-osint import captura.html --source 1 --url https://foro.example/hilo/42
+tor-osint sources add tor http://<id-v3>.onion/    # registra; no visita
+tor-osint crawl                                    # una petición por fuente, por Tor
 tor-osint changes                                  # ¿qué cambió?
 tor-osint alerts                                   # coincidencias de la watchlist
 tor-osint related CVE-2024-3400 --history          # ¿dónde y cuándo se vio?

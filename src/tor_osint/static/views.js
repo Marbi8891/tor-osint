@@ -407,14 +407,15 @@ export async function renderSettings() {
       h("dt", {}, "Tiempo máximo"), h("dd", {}, `${s.timeout} s por consulta`),
       h("dt", {}, "Pausa"), h("dd", {}, `${s.delay} s entre consultas`),
       h("dt", {}, "Tamaño máximo"), h("dd", {}, `${(s.max_bytes / 1048576).toFixed(1)} MiB por respuesta`),
-      h("dt", {}, "Límite"), h("dd", {}, `${s.max_queries} consultas por ejecución`))),
-    h("h2", {}, "Proveedores registrados"),
-    table(["Proveedor", "Servidores", "Admite", "Estado"],
+      h("dt", {}, "Límite"), h("dd", {}, `${s.max_queries} consultas por ejecución`),
+      h("dt", {}, "Tor"), h("dd", {}, `Proxy ${s.tor.socks} · ${s.tor.timeout} s por petición · pausa de ${s.tor.delay} s · ${s.tor.max_urls} fuentes por ejecución`))),
+    h("h2", {}, "Orígenes externos"),
+    table(["Origen", "Servidores", "Admite", "Estado"],
       s.providers.map((p) => h("tr", {}, h("td", {}, p.label, h("br"), code(p.id)),
         h("td", {}, p.hosts.map((x) => h("div", {}, code(x)))), h("td", {}, p.accepts),
         h("td", {}, h("span", { class: p.enabled ? "pill warn" : "pill" }, p.enabled ? "habilitado" : "desactivado"))))),
     h("p", {}, "Para habilitar consultas, arranca con ", code("tor-osint --providers crtsh,rdap web"), " o define ", code("TOR_OSINT_PROVIDERS"), "."),
-    h("p", { class: "notice" }, "Al consultar, el proveedor conoce tu IP y el indicador. No se le envía nada más de la investigación."),
+    h("p", { class: "notice" }, "Al consultar, el proveedor conoce tu IP y el indicador. No se le envía nada más de la investigación. El origen Tor es distinto: contacta con el propio servicio onion."),
   ];
 }
 

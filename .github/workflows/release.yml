@@ -1,7 +1,7 @@
 name: Release
 
 # Publica una versión: comprueba que coincide con pyproject.toml, construye el paquete,
-# crea la etiqueta y la GitHub Release (notas tomadas de CHANGELOG.md) y publica la imagen
+# crea la etiqueta y la GitHub Release (notas tomadas de CHANGELOG.md) y publica las imágenes
 # Docker en GitHub Container Registry. Las candidatas (1.0.0rc1) salen como "pre-release" y
 # no mueven la etiqueta "latest".
 #
@@ -80,15 +80,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ github.token }}
 
-      - name: Publicar imagen en ghcr.io
+      - name: Publicar imágenes en ghcr.io
         run: |
           owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
           app="ghcr.io/$owner/tor-osint"
-          docker build -f docker/Dockerfile \
-            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
-            --label "org.opencontainers.image.version=$VERSION" -t "$app:$VERSION" .
-          docker push "$app:$VERSION"
-          if [[ "$VERSION" != *rc* ]]; then
-            docker tag "$app:$VERSION" "$app:latest"
-            docker push "$app:latest"
-          fi
+          tor="ghcr.io/$owner/tor-osint-tor"
+          labels=(--label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY"
+                  --label "org.opencontainers.image.version=$VERSION")
+          docker build -f docker/Dockerfile "${labels[@]}" -t "$app:$VERSION" .
+          docker build "${labels[@]}" -t "$tor:$VERSION" docker/tor
+          for image in "$app" "$tor"; do
+            docker push "$image:$VERSION"
+            if [[ "$VERSION" != *rc* ]]; then
+              docker tag "$image:$VERSION" "$image:latest"
+              docker push "$image:latest"
+            fi
+          done

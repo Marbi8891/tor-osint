@@ -2,9 +2,26 @@
 
 ## Garantía
 
-tor-osint no abre conexiones HTTP, DNS, SOCKS ni de ningún otro tipo hacia el dominio, IP, URL o
+Mientras no habilites Tor, tor-osint no abre conexiones de ningún tipo hacia el dominio, IP, URL o
 servicio onion investigado. El indicador es un dato: solo puede salir del equipo como parámetro de una
 consulta a un proveedor registrado y habilitado.
+
+| Modo | Se activa con | Quién recibe la conexión | ¿Pasivo? |
+|---|---|---|---|
+| Local | siempre | nadie | Sí |
+| Proveedores | `--providers crtsh,…` | el proveedor | Sí, respecto al objetivo |
+| Tor | `crawl`, `tor-check` o `--providers tor` | **la fuente onion** (o check.torproject.org) | **No** |
+
+## Modo Tor
+
+- Solo visita URLs `.onion` válidas registradas como fuente. `crawl --url` la registra.
+- Una petición por fuente y ejecución. Los enlaces encontrados se guardan como IOC, nunca se visitan.
+- Las redirecciones solo se aceptan dentro del mismo servicio onion.
+- El nombre se resuelve dentro de Tor (`socks5h`). El proxy tiene que ser local.
+- Sin formularios, sesiones ni JavaScript. Límites en `TOR_TIMEOUT`, `TOR_DELAY`, `TOR_MAX_BYTES` y
+  `TOR_MAX_URLS`.
+- Cada visita se audita antes de conectar.
+- Al migrar desde la 0.5, las fuentes onion quedan en pausa: actualizar no provoca visitas.
 
 ## Proveedores registrados
 
@@ -33,9 +50,14 @@ escanee ni resuelva el objetivo.
 | Certificado TLS válido para el proveedor | `provider_client.py` | `test_certificate_must_match_provider` |
 | Límite de tiempo total, tamaño, tipo de contenido y estructura | `provider_client.py`, `connectors.py` | `test_bad_responses_are_errors`, `test_connectors_reject_unexpected_structures` |
 | Auditoría antes de conectar: sin registro no hay consulta | `provider_client.py` | `test_query_is_not_sent_if_it_cannot_be_audited` |
-| Solo un módulo puede abrir conexiones | todo el paquete | `test_architecture.py` |
+| Solo los dos clientes pueden abrir conexiones | todo el paquete | `test_architecture.py` |
 | Barrera de proceso para cualquier otra conexión o DNS | `network_guard.py` | `test_process_guard_blocks_everything_else` |
 | Contenedores `web` y `cli` sin salida | `docker-compose.yml` | trabajo «Docker aislado» del CI |
+| Tor desactivado salvo petición expresa | `collect.py` | `test_collect_does_not_use_tor_unless_enabled` |
+| Solo fuentes registradas, sin seguir enlaces | `collect.py` | `test_crawl_visits_only_registered_sources_once` |
+| Redirecciones a otro servicio, rechazadas | `tor.py` | `test_rejects_redirect_to_an_unregistered_onion` |
+| Nombre `.onion` resuelto dentro de Tor | `tor.py` | `test_installed_crawl_goes_through_socks_with_the_guard_active` |
+| El contenedor `crawl` solo sale por Tor | `docker-compose.yml` | trabajo «Docker + Tor real» del CI |
 
 ## Límites
 
@@ -46,11 +68,11 @@ escanee ni resuelva el objetivo.
   contenedor la restricción la aplica la aplicación. Para más garantías, usa un cortafuegos externo.
 - **El servicio `web` de Docker bloquea la salida quitando el NAT.** Impide llegar a Internet, no a
   otros servicios del propio equipo anfitrión.
-- **No hay anonimato.** El proveedor conoce tu IP y el indicador, y trata esos datos según sus normas.
+- **No hay anonimato frente a los proveedores.** Esas consultas no pasan por Tor. El proveedor conoce tu IP y el indicador, y trata esos datos según sus normas.
 - **Abrir el navegador** (`web --open`) es una acción de tu sistema, fuera de la barrera.
 
 ## Fuera de alcance
 
-Crawler, descubrimiento de servicios, escaneo de puertos, DNS directo, comprobaciones contra el
+Descubrimiento de servicios, crawling recursivo, escaneo de puertos, DNS directo, comprobaciones contra el
 objetivo, inicio de sesión, formularios, fuerza bruta, explotación y descarga de las URLs encontradas.
 Las respuestas RDAP guardan el registrador, no los contactos personales.

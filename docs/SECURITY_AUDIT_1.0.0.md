@@ -10,7 +10,7 @@ una prueba de penetración**.
 
 | Id | Severidad | Fallo reproducido | Corrección | Test |
 |---|---|---|---|---|
-| S-01 | Crítica | El crawler heredado conectaba con los objetivos sin pasar por la política | Código retirado; salida única | `test_only_provider_client_imports_network_modules`, `test_legacy_tor_code_is_gone` |
+| S-01 | Crítica | El crawler conectaba con los objetivos sin pasar por la política ni por ningún permiso | Tor es un origen que hay que habilitar, limitado a fuentes registradas y bajo la barrera de proceso | `test_only_the_two_clients_import_network_modules`, `test_collect_does_not_use_tor_unless_enabled` |
 | S-02 | Crítica | La allowlist aceptaba `https://web.archive.org/save/<objetivo>`, que provoca una visita al objetivo | URL construida por la política | `test_only_the_exact_provider_url_is_allowed` |
 | S-03 | Alta | Denegación de servicio: IOC y redacción en tiempo cuadrático (11 s con 40 KB) | Algoritmos lineales | `test_hostile_text_is_analysed_in_linear_time` |
 | S-04 | Alta | Exportar a un enlace simbólico sobrescribía el fichero de destino | `os.replace` sobre temporal único | `test_export_replaces_symlink_instead_of_following_it` |
@@ -32,7 +32,7 @@ HTTP) y H-05 (regex con tiempo máximo). H-02 (raíz de confianza) queda resuelt
 
 | Categoría | Resultado |
 |---|---|
-| SSRF | Sin URLs del usuario. IP pública validada y fijada; sin redirecciones ni proxies |
+| SSRF | Proveedores: sin URLs del usuario, IP pública validada y fijada, sin redirecciones ni proxies. Tor: solo `.onion` registradas, con proxy local |
 | XSS | `textContent` en toda la interfaz, CSP sin `unsafe-inline`; informe escapado y sin scripts. Contenido hostil probado en Chrome sin ejecución |
 | CSRF | Token por proceso, `Origin`, `SameSite=Strict`, `Sec-Fetch-Site`, JSON obligatorio |
 | Inyección SQL | Parámetros en todas las consultas; solo se interpolan literales fijos y marcadores |
@@ -45,13 +45,14 @@ HTTP) y H-05 (regex con tiempo máximo). H-02 (raíz de confianza) queda resuelt
 | Acceso local | Solo loopback, con sesión |
 | Permisos | `0600` en POSIX. En Windows dependen de la carpeta |
 | Integridad de informes | SHA-256, cadena y ancla. **Sin ancla externa no es independiente de la máquina local** |
-| Dependencias | 2 directas (4 en total), fijadas por hash en Docker |
+| Dependencias | 3 directas, fijadas por hash en Docker |
 | Contenedores | UID sin privilegios, sin capacidades, `no-new-privileges`, solo lectura, límites de memoria y procesos |
 
 ## Riesgos aceptados
 
 | Riesgo | Motivo |
 |---|---|
+| El modo Tor contacta con la fuente onion | Decisión del propietario (ADR-007); a petición, una visita por fuente |
 | La barrera de proceso no cubre extensiones nativas | Las dependencias no abren conexiones; Docker añade otra capa |
 | El servicio `query` de Docker puede llegar a cualquier destino | Docker no filtra por dominio; la aplicación sí |
 | `audit_log` editable por quien controle la base | Es un registro de trabajo, no una prueba de autoría |

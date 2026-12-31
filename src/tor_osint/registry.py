@@ -1,6 +1,7 @@
 """Registro de fuentes: alta, edición, baja, clasificación, estado e historial.
 
-Una fuente ``provider`` es una consulta guardada (proveedor registrado + indicador). Una
+Una fuente ``provider`` es una consulta guardada: proveedor registrado + indicador, o ``tor`` +
+URL onion que se visita con ``crawl`` o ``collect`` si ese origen está habilitado. Una
 fuente ``reference`` describe el origen de documentos importados a mano: su ``locator`` es
 solo un dato y ningún módulo lo usa como destino de red.
 """
@@ -12,10 +13,16 @@ import re
 import sqlite3
 from typing import Any
 
+from .config import TOR
 from .database import audit, utc_now
 from .passive_policy import PROVIDERS, query_indicator
 from .redact import redact
-from .sources import SourceLoadResult, parse_sources
+from .sources import (
+    SourceLoadResult,
+    is_valid_onion_url,
+    normalize_onion_url,
+    parse_sources,
+)
 
 STATUSES = ("active", "paused", "retired")
 # Escala Admiralty (OTAN) de fiabilidad de la fuente.
@@ -51,8 +58,13 @@ def add_source(
 ) -> int:
     """Da de alta una fuente y devuelve su id. No realiza ninguna conexión."""
     if kind == "provider":
-        locator = query_indicator(provider or "", locator)
-        name = name or f"{provider}: {locator}"
+        if provider == TOR:
+            if len(locator) > MAX_LOCATOR or not is_valid_onion_url(locator):
+                raise ValueError("no es una URL .onion válida")
+            locator = normalize_onion_url(locator)
+        else:
+            locator = query_indicator(provider or "", locator)
+        name = name or f"{provider}: {locator}"[:MAX_NAME]
     elif kind == "reference":
         if provider:
             raise ValueError("una referencia no tiene proveedor")
@@ -197,13 +209,13 @@ def record_run(conn: sqlite3.Connection, source_id: int, result: str, **details:
 def import_legacy_sources(
     conn: sqlite3.Connection, lines: list[str]
 ) -> tuple[int, SourceLoadResult]:
-    """Registra las URLs de un ``sources.txt`` antiguo como referencias (nunca se visitan)."""
+    """Registra las URLs de un ``sources.txt`` como fuentes Tor. No las visita."""
     parsed = parse_sources(lines)
-    known = {r[0] for r in conn.execute("SELECT name FROM sources")}
+    known = {r[0] for r in conn.execute("SELECT locator FROM sources WHERE provider = ?", (TOR,))}
     added = 0
     for url in parsed.valid:
-        if url[:MAX_NAME] not in known:
-            add_source(conn, "reference", url, category="heredada")
+        if url not in known:
+            add_source(conn, "provider", url, provider=TOR)
             added += 1
     return added, parsed
 
@@ -214,4 +226,7 @@ def provider_catalog(enabled: frozenset[str]) -> list[dict[str, Any]]:
         {"id": key, "label": p.label, "hosts": sorted(p.hosts), "enabled": key in enabled,
          "accepts": "término" if p.accepts_terms else "dominio"}
         for key, p in PROVIDERS.items()
+    ] + [
+        {"id": TOR, "label": "Tor (contacta con el servicio onion)", "hosts": ["*.onion"],
+         "enabled": TOR in enabled, "accepts": "URL .onion"}
     ]  # fmt: skip

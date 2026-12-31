@@ -29,10 +29,13 @@ def _commands():
         for block in re.findall(r"```(?:bash|powershell)\n(.*?)```", path.read_text("utf-8"), re.S):
             for line in block.splitlines():
                 line = line.split("  #")[0]
-                line = re.sub(r"docker compose run --rm (?:cli|query) ", "tor-osint ", line)
+                line = re.sub(r"docker compose run --rm (?:cli|query|crawl) ", "tor-osint ", line)
                 for part in line.split("&&"):
                     if part.strip().startswith("tor-osint "):
-                        yield path.name, part.strip().replace("<sha256>", "a" * 64)
+                        yield (
+                            path.name,
+                            part.strip().replace("<sha256>", "a" * 64).replace("<id-v3>", "a" * 56),
+                        )
 
 
 def test_documented_commands_parse():

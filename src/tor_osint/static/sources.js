@@ -11,6 +11,11 @@ const RELIABILITY = {
 const ACTIONS = {
   "source.add": "Alta", "source.update": "Modificación", "source.remove": "Eliminación", "source.run": "Recopilación",
 };
+const ACCEPTS = {
+  término: ["Término", "acme corp"],
+  dominio: ["Dominio", "example.com"],
+  "URL .onion": ["URL .onion", "http://<56 caracteres>.onion/"],
+};
 const MAX_IMPORT = 10 * 1024 * 1024;
 
 function options(map, current) {
@@ -20,7 +25,7 @@ function options(map, current) {
 function addForm(providers) {
   const type = h("select", {},
     h("option", { value: "" }, "Referencia (documentos que importas tú)"),
-    providers.map((p) => h("option", { value: p.id }, `Consulta a ${p.label}`)));
+    providers.map((p) => h("option", { value: p.id }, p.id === "tor" ? "Servicio onion (por Tor)" : `Consulta a ${p.label}`)));
   const locator = h("input", { type: "text", required: true, maxlength: 2000, spellcheck: "false", autocomplete: "off" });
   const locatorLabel = h("span", {});
   const name = h("input", { type: "text", maxlength: 200, placeholder: "opcional" });
@@ -29,10 +34,11 @@ function addForm(providers) {
   const hint = h("p", { class: "muted flush-bottom" });
   const sync = () => {
     const p = providers.find((x) => x.id === type.value);
-    locatorLabel.textContent = p ? (p.accepts === "término" ? "Término" : "Dominio") : "Origen";
-    locator.placeholder = p ? (p.accepts === "término" ? "acme corp" : "example.com") : "nombre o dirección del origen";
-    hint.textContent = p
-      ? `Dar de alta no envía nada. Al consultar, ${p.hosts.join(", ")} conocerá tu IP y este ${p.accepts}.`
+    locatorLabel.textContent = p ? ACCEPTS[p.accepts][0] : "Origen";
+    locator.placeholder = p ? ACCEPTS[p.accepts][1] : "nombre o dirección del origen";
+    hint.textContent = p?.id === "tor"
+      ? "Dar de alta no visita nada. Al consultar, la aplicación contacta con el servicio onion a través de Tor."
+      : p ? `Dar de alta no envía nada. Al consultar, ${p.hosts.join(", ")} conocerá tu IP y este ${p.accepts}.`
       : "El origen es solo un dato: la aplicación nunca lo visita.";
   };
   type.addEventListener("change", sync);
@@ -103,7 +109,7 @@ function sourceRow(s, enabled) {
     h("td", { class: "num" }, link(`/iocs?source=${s.id}`, String(s.pages))),
     h("td", { class: "hide-sm" }, s.last_run_at ? [fmtDate(s.last_run_at), h("br"), h("span", { class: "muted" }, s.last_result)] : "—"),
     h("td", {}, h("div", { class: "row" },
-      s.provider ? h("button", { type: "button", class: "small", disabled: !enabled.has(s.provider) || s.status === "retired", title: enabled.has(s.provider) ? null : "Proveedor no habilitado", onclick: () => startCollect([s.id]) }, "Consultar") : null,
+      s.provider ? h("button", { type: "button", class: "small", disabled: !enabled.has(s.provider) || s.status === "retired", title: enabled.has(s.provider) ? null : "Origen no habilitado", onclick: () => startCollect([s.id]) }, "Consultar") : null,
       h("button", { type: "button", class: "small secondary", onclick: rename }, "Renombrar"),
       h("button", { type: "button", class: "small secondary", onclick: remove }, "Eliminar"))));
 }
@@ -114,7 +120,7 @@ export async function renderSources() {
   const runnable = data.items.filter((s) => s.status === "active" && enabled.has(s.provider));
   return [
     h("h1", {}, "Fuentes"),
-    h("p", { class: "lead" }, "Origen de cada evidencia: documentos que importas tú o consultas a proveedores registrados."),
+    h("p", { class: "lead" }, "Origen de cada evidencia: documentos que importas tú, consultas a proveedores registrados o servicios onion que añades tú."),
     enabled.size ? null : h("p", { class: "notice" }, "Las consultas externas están desactivadas. ", link("/settings", "Cómo habilitarlas")),
     h("div", { class: "grid-2" }, addForm(data.providers), importForm(data.items.filter((s) => s.kind === "reference"))),
     h("div", { class: "row spread" }, h("h2", {}, `Fuentes registradas (${data.items.length})`),

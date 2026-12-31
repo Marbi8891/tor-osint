@@ -18,7 +18,9 @@ Incluye la versión, cómo reproducirlo y el impacto. Intentaré responder en 7 
 
 Interesan especialmente:
 
-- cualquier forma de que la herramienta conecte con algo que no sea un proveedor habilitado;
+- cualquier forma de que la herramienta conecte con algo que no sea un proveedor habilitado o una fuente onion
+  registrada, o de que lo haga sin habilitarlo;
+- fugas de tráfico o DNS fuera de Tor en `crawl`;
 - que un indicador `.onion`, una IP o un nombre interno salga del equipo;
 - ejecución o renderizado de contenido importado (XSS en la interfaz o en el informe);
 - acceso a la interfaz web sin la clave de sesión, CSRF o DNS rebinding;
@@ -41,6 +43,6 @@ Los controles de red y sus límites están en [Modelo pasivo](docs/PASSIVE_OSINT
 
 ## Uso responsable
 
-Herramienta para investigación pasiva y autorizada, cumpliendo la legislación aplicable, incluida la de
+Herramienta para investigación autorizada, pasiva por defecto, cumpliendo la legislación aplicable, incluida la de
 protección de datos. No incluye ni incluirá autenticación, explotación, evasión de controles ni
-interacción con los objetivos.
+envío de formularios. Usa `crawl` solo con fuentes que tengas legitimidad para consultar.

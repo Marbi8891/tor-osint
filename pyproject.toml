@@ -30,6 +30,7 @@ classifiers = [
 dependencies = [
     "beautifulsoup4>=4.12",
     "regex>=2024.11.6",
+    "requests[socks]>=2.32",  # solo para el origen Tor (tor.py)
 ]
 
 [project.optional-dependencies]

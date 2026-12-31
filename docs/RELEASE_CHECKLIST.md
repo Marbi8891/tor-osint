@@ -16,13 +16,13 @@ Versión en la rama: `1.0.0rc1`. No se ha creado ninguna etiqueta ni release.
 | 8 | Custodia reproducible | ✅ | Cadena y ancla, con tests de manipulación |
 | 9 | Regresión de seguridad | ✅ | Un test por fallo en [SECURITY_AUDIT_1.0.0.md](SECURITY_AUDIT_1.0.0.md) |
 | 10 | Docker con privilegios mínimos | ✅ | CI «Docker aislado» con la imagen oficial: arranque, sesión, sin salida y verificación. En local: UID 1000, sin capacidades, solo lectura |
-| 11 | CI en verde | ✅ | PR #11: Python 3.10 a 3.14 en Linux, 3.13 en Windows, paquete, Docker y CodeQL |
+| 11 | CI en verde | ✅ | PR #11: Python 3.10 a 3.14 en Linux, 3.13 en Windows, paquete, Docker, Tor real y CodeQL |
 | 12 | Documentación conforme al código | ✅ | `test_docs.py` comprueba comandos, enlaces y tests citados |
 | 13 | Distribución reproducible | ✅ | `make dist-check`: wheel y sdist idénticos en dos construcciones |
 
 ## Bloqueos para publicar 1.0.0
 
-- [ ] El propietario aprueba ADR-001 (retirar Tor) y ADR-002 (consultas desactivadas por defecto).
+- [ ] El propietario aprueba ADR-007 (Tor como modo explícito) y ADR-002 (consultas desactivadas por defecto).
 - [ ] Una consulta real por proveedor, con un dominio propio:
   `tor-osint --providers crtsh query crtsh tu-dominio.com` (y `rdap`, `internet_archive`, `gdelt`).
 - [ ] Revisión de la PR por una segunda persona.

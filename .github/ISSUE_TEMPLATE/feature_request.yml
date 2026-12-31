@@ -19,7 +19,7 @@ body:
     id: scope
     attributes:
       label: Alcance
-      description: tor-osint es estrictamente pasivo. Ver CONTRIBUTING.md.
+      description: tor-osint es pasivo por defecto. Ver CONTRIBUTING.md.
       options:
-        - label: La propuesta no contacta con objetivos, no descubre servicios y no añade consultas externas activadas por defecto.
+        - label: La propuesta no contacta con objetivos fuera del modo Tor, no descubre servicios y no añade consultas externas activadas por defecto.
           required: true

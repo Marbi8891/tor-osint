@@ -18,7 +18,8 @@ Referencia de la versión 1.0. Visión general en el [README](../README.md); gar
 
 ## Instalación
 
-Requisitos: Python 3.10 a 3.14. Dependencias: `beautifulsoup4` y `regex`.
+Requisitos: Python 3.10 a 3.14. Dependencias: `beautifulsoup4`, `regex` y `requests[socks]`
+(solo para Tor).
 
 **Linux y macOS**
 
@@ -41,6 +42,15 @@ pip install .
 En Windows los permisos privados de los ficheros dependen de la carpeta: guarda `data` y `results`
 dentro de tu perfil de usuario.
 
+**Tor** (solo si vas a usar `crawl`)
+
+```bash
+sudo apt install -y tor && sudo systemctl enable --now tor
+tor-osint tor-check
+```
+
+En Windows o macOS, abre Tor Browser y usa `--socks 127.0.0.1:9150`.
+
 **Docker** (Compose v2)
 
 ```bash
@@ -48,7 +58,11 @@ mkdir -p data results
 docker compose up -d --build
 docker compose logs web                               # enlace con la clave de sesión
 docker compose run --rm cli import data/captura.html --source 1
-docker compose run --rm query query crtsh example.com # único servicio con salida a Internet
+docker compose run --rm query query crtsh example.com # consulta a un proveedor
+
+docker compose up -d --build --wait tor               # el primer arranque tarda minutos
+docker compose run --rm crawl tor-check
+docker compose run --rm crawl crawl
 ```
 
 Si tu usuario no es el 1000: `TOR_OSINT_UID=$(id -u) TOR_OSINT_GID=$(id -g) docker compose up -d`.
@@ -59,12 +73,20 @@ de ficheros de solo lectura.
 
 | Variable | Por defecto | Descripción |
 |---|---|---|
-| `TOR_OSINT_PROVIDERS` | vacío | Proveedores habilitados, separados por comas. Opción: `--providers` |
+| `TOR_OSINT_PROVIDERS` | vacío | Orígenes habilitados: `crtsh`, `internet_archive`, `rdap`, `gdelt`, `tor`. Opción: `--providers` |
 | `TOR_OSINT_TIMEOUT` | `30` | Segundos por consulta (1-60) |
 | `TOR_OSINT_DELAY` | `5` | Segundos mínimos entre consultas de una ejecución (mínimo 1) |
 | `TOR_OSINT_MAX_BYTES` | `5242880` | Tamaño máximo de respuesta (máximo 20 MiB) |
 | `TOR_OSINT_MAX_QUERIES` | `25` | Consultas máximas por `collect` (máximo 200) |
 | `TOR_OSINT_WEB_TOKEN` | aleatoria | Clave de acceso a la web, de 16 caracteres o más |
+
+| Tor | Por defecto | Opción de `crawl` | Descripción |
+|---|---|---|---|
+| `TOR_SOCKS` | `127.0.0.1:9050` | `--socks` | Proxy SOCKS **local** (Tor Browser usa 9150) |
+| `TOR_TIMEOUT` | `60` | `--timeout` | Segundos por petición (1-300) |
+| `TOR_DELAY` | `2` | `--delay` | Segundos entre peticiones (mínimo 0,5) |
+| `TOR_MAX_BYTES` | `2097152` | `--max-bytes` | Tamaño máximo; lo que exceda se trunca |
+| `TOR_MAX_URLS` | `100` | `--max-urls` | Fuentes por ejecución |
 
 Opciones globales, **antes** del comando: `--providers`, `--data-dir`, `--db`, `--results-dir`, `-v`.
 Un valor no válido detiene el programa con código 2.
@@ -72,7 +94,7 @@ Un valor no válido detiene el programa con código 2.
 ## Conceptos
 
 - **Fuente**: de dónde sale una evidencia. Puede ser una *referencia* (documentos que importas) o una
-  *consulta* guardada (proveedor + indicador).
+  *consulta* guardada (proveedor + indicador, o `tor` + URL onion).
 - **Página**: un documento o una consulta, identificado por su dirección.
 - **Versión**: cada importación o consulta de la misma dirección. Se comparan entre sí.
 - **IOC**: indicador extraído y normalizado. Su historial se conserva aunque desaparezca de la página.
@@ -98,6 +120,19 @@ tor-osint providers                                  # catálogo y estado
 tor-osint --providers crtsh query crtsh example.com  # guarda la fuente y consulta
 tor-osint --providers crtsh,rdap collect             # una consulta por fuente activa
 ```
+
+**Fuentes onion por Tor**
+
+```bash
+tor-osint sources add tor http://<id-v3>.onion/      # valida el checksum v3; no visita
+tor-osint tor-check                                  # --show-ip muestra la IP de salida
+tor-osint crawl                                      # todas las fuentes Tor activas
+tor-osint crawl --url http://<id-v3>.onion/ --timeout 120
+tor-osint --providers crtsh,tor collect              # proveedores y Tor en una ejecución
+```
+
+`crawl` contacta con el servicio. Los enlaces onion que encuentre aparecen en `tor-osint iocs --type onion`:
+decide tú si registrarlos.
 
 `import` admite `.html`, `.htm`, `.xhtml`, `.txt`, `.md`, `.log`, `.csv` y `.json`, hasta 20 MiB. No
 ejecuta nada y no abre la dirección de `--url`. `--save-raw` guarda además el original **sin redactar**
@@ -152,7 +187,7 @@ Secciones: panel, fuentes (alta, edición, importación y consultas), cambios, c
 IOCs, grafo (con vista de tabla), watchlist, duplicados, exportación con verificación y auditoría, y
 configuración. Los datos salen siempre de la base de datos local.
 
-La web no puede habilitar proveedores: se hace al arrancar (`tor-osint --providers crtsh web`).
+La web no puede habilitar proveedores ni Tor: se hace al arrancar (`tor-osint --providers crtsh,tor web`).
 Desde la web se importan documentos de hasta 10 MB.
 
 ## API local
@@ -255,17 +290,17 @@ a otro nombre y vuelve a exportar.
 
 1. Haz una copia de `data/` y `results/`.
 2. Instala la versión nueva y ejecuta `tor-osint sources`. La base se migra sola y tus fuentes onion
-   aparecen como referencias retiradas.
+   quedan registradas **en pausa**. Reactívalas con `tor-osint sources edit ID --status active`.
 3. Si tenías URLs en `data/sources.txt` sin recopilar: `tor-osint sources import-list data/sources.txt`.
 
 | 0.5 | 1.0 |
 |---|---|
-| `crawl`, `crawl --url` | `import` para documentos; `query` y `collect` para proveedores |
-| `tor-check`, `--socks` | Retirados: no hay cliente Tor |
-| `sources --add` | `sources add reference …` |
+| `crawl`, `crawl --url`, `tor-check`, `--socks`, `TOR_*` | Igual. `crawl` usa las fuentes registradas, no `sources.txt` |
+| Redirecciones a otra onion | Rechazadas: registra el destino si procede |
+| Crawl desde la web | Arranca con `--providers tor` |
+| `sources --add` | `sources add tor …` |
 | `sources --discovered` | `iocs --type onion` (solo como dato) |
-| `TOR_*` | `TOR_OSINT_*` |
-| Servicio `tor` de Compose | Retirado |
+| `docker compose run --rm cli crawl` | `docker compose run --rm crawl crawl` |
 
 Una base migrada a la 1.0 no se puede abrir con la 0.5: usa la copia `.v3.bak`.
 
@@ -274,7 +309,8 @@ Una base migrada a la 1.0 no se puede abrir con la 0.5: usa la copia `.v3.bak`.
 ```mermaid
 flowchart LR
     F[Documento importado] --> C[collect]
-    P[Proveedor registrado] --> K[provider_client<br/>única salida]
+    T[Fuente onion registrada] --> O[tor<br/>solo a petición] --> C
+    P[Proveedor registrado] --> K[provider_client]
     Y[passive_policy<br/>construye la URL] --> K
     K --> N[connectors<br/>texto estable] --> C
     C --> R[parser · redact] --> I[ioc · dedup] --> D[(SQLite)]
@@ -285,6 +321,7 @@ flowchart LR
 | Módulo | Responsabilidad |
 |---|---|
 | `passive_policy.py`, `provider_client.py`, `network_guard.py` | Política, cliente HTTPS y barrera de proceso |
+| `tor.py` | Cliente Tor por `socks5h` y `tor-check` |
 | `connectors.py`, `collect.py`, `registry.py` | Formato de respuestas, entrada de contenido y fuentes |
 | `parser.py`, `redact.py`, `ioc.py`, `crypto.py`, `sources.py` | Análisis de texto, credenciales, IOCs y validación onion |
 | `database.py`, `changes.py`, `search.py`, `dedup.py` | Persistencia, versiones, búsqueda y duplicados |

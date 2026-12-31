@@ -4,10 +4,10 @@ Gracias por el interés. Antes de proponer cambios, ten en cuenta el alcance.
 
 ## Alcance (no negociable)
 
-tor-osint es **estrictamente pasiva**. No se aceptan cambios que añadan:
+tor-osint es **pasiva por defecto**; Tor es un modo explícito sobre fuentes registradas. No se aceptan cambios que añadan:
 
-- conexiones con objetivos investigados, incluidos los servicios onion;
-- descubrimiento de servicios, crawling o seguimiento de enlaces;
+- conexiones con objetivos fuera del modo Tor, o con servicios onion no registrados;
+- descubrimiento de servicios, crawling recursivo o seguimiento de enlaces;
 - autenticación, formularios, fuerza bruta o explotación;
 - consultas externas activadas por defecto;
 - ejecución o renderizado de contenido importado.
@@ -29,7 +29,7 @@ ficticios (`example.com`, `203.0.113.0/24`), nunca los de una investigación.
 
 ## Reglas de código
 
-- Toda conexión saliente pasa por `provider_client.py`. `test_architecture.py` lo comprueba.
+- Toda conexión saliente pasa por `provider_client.py` o `tor.py`. `test_architecture.py` lo comprueba.
 - Contenido importado = no confiable. En el frontend, nunca `innerHTML`.
 - SQL parametrizado; sin consultas dentro de bucles si basta una.
 - Los ficheros de salida se escriben con `fsutil.write_atomic`.
