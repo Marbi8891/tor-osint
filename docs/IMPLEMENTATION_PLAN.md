@@ -9,8 +9,8 @@
 | 5. Funcionalidades OSINT | Hecha | Fuentes, historial de IOC, filtros, cronología, exportaciones validadas |
 | 6. Interfaz web | Hecha | 20 vistas en claro y oscuro, a 1280 y 390 px |
 | 7. CLI y base de datos | Hecha | Esquema 4; migración probada con datos creados por la 0.5 |
-| 8. Docker | Hecha en local con imagen base sustituta | Falta confirmarlo en el CI |
-| 9. Calidad | Hecha | Python 3.10 a 3.14 |
+| 8. Docker | Hecha | CI con la imagen oficial, incluida la prueba de aislamiento |
+| 9. Calidad | Hecha | 438 tests; Python 3.10 a 3.14 en Linux y 3.13 en Windows |
 | 10. Documentación | Hecha | README, manual, seguridad, contribución y decisiones |
 | 11. Candidata | Preparada | [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md) |
 

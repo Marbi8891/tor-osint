@@ -93,9 +93,13 @@ jobs:
         run: |
           probe="import socket; socket.create_connection(('1.1.1.1', 443), 5)"
           python3 -c "$probe"   # el anfitrión sí sale: la prueba es válida
-          ! docker compose exec -T web python -c "$probe"
-          ! docker compose exec -T web python -c "import socket; socket.gethostbyname('github.com')"
-          ! docker compose run --rm --entrypoint python cli -c "$probe"
+          # "! orden" no detiene el paso con "set -e": hay que fallar de forma explícita.
+          blocked() { if "$@"; then echo "::error::hay salida: $*"; exit 1; fi; }
+          blocked docker compose exec -T web python -c "$probe"
+          blocked docker compose exec -T web python -c "import socket; socket.gethostbyname('github.com')"
+          blocked docker compose run --rm --entrypoint python cli -c "$probe"
+          # Contraprueba: con red de salida, la misma sonda sí conecta.
+          docker compose run --rm --entrypoint python query -c "$probe"
       - name: Offline workflow and evidence verification
         run: |
           docker compose run --rm cli sources add reference Lab

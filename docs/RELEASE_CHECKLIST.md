@@ -15,8 +15,8 @@ Versión en la rama: `1.0.0rc1`. No se ha creado ninguna etiqueta ni release.
 | 7 | Exportadores validados | ✅ con límites | `stix2`, `stix2-validator` y `pymisp`. Sin instancia MISP real |
 | 8 | Custodia reproducible | ✅ | Cadena y ancla, con tests de manipulación |
 | 9 | Regresión de seguridad | ✅ | Un test por fallo en [SECURITY_AUDIT_1.0.0.md](SECURITY_AUDIT_1.0.0.md) |
-| 10 | Docker con privilegios mínimos | Pendiente del CI | Local, con imagen base sustituta: UID 1000, sin capacidades, solo lectura, sin salida |
-| 11 | CI en verde | Pendiente del CI | Ver la PR |
+| 10 | Docker con privilegios mínimos | ✅ | CI «Docker aislado» con la imagen oficial: arranque, sesión, sin salida y verificación. En local: UID 1000, sin capacidades, solo lectura |
+| 11 | CI en verde | ✅ | PR #11: Python 3.10 a 3.14 en Linux, 3.13 en Windows, paquete, Docker y CodeQL |
 | 12 | Documentación conforme al código | ✅ | `test_docs.py` comprueba comandos, enlaces y tests citados |
 | 13 | Distribución reproducible | ✅ | `make dist-check`: wheel y sdist idénticos en dos construcciones |
 
