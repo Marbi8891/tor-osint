@@ -60,6 +60,12 @@ def test_regex_max_matches(conn):
     assert len(regex_search(conn, r"w\d+", max_matches=5)[0].matches) == 5
 
 
+def test_regex_execution_timeout(conn):
+    add(conn, "http://a.onion/", "a" * 20_000 + "!")
+    with pytest.raises(ValueError, match="tiempo máximo"):
+        regex_search(conn, r"(a+)+$")
+
+
 @pytest.mark.parametrize("pattern", ["(", "a" * (MAX_PATTERN_LEN + 1)])
 def test_regex_invalid(conn, pattern):
     with pytest.raises(ValueError):

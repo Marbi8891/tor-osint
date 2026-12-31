@@ -1,64 +1,102 @@
-# Laboratorio reproducible: Tor + tor-osint.
+# Laboratorio local de tor-osint. Por defecto ningún contenedor tiene salida a Internet.
 #
-#   docker compose up -d --build          # Tor + interfaz web en http://127.0.0.1:8765/
-#   TOR_OSINT_PORT=9000 docker compose up -d   # otro puerto en el anfitrión
-#   docker compose run --rm cli tor-check
-#   docker compose run --rm cli crawl
-#   docker compose run --rm cli report
+#   mkdir -p data results
+#   docker compose up -d --build              # interfaz web en 127.0.0.1:8765
+#   docker compose logs web                   # muestra el enlace con la clave de sesión
+#   docker compose run --rm cli sources       # cualquier comando local, sin red
+#   docker compose run --rm query query crtsh example.com   # consulta externa explícita
+#   docker compose up -d --build --wait tor   # Tor; el primer arranque tarda minutos
+#   docker compose run --rm crawl tor-check
+#   docker compose run --rm crawl crawl       # visita las fuentes onion registradas
 #
-# El puerto web se publica SOLO en el 127.0.0.1 del anfitrión. El SOCKS de Tor no se
-# publica: solo es accesible desde la red interna de Compose.
+# El puerto web se publica SOLO en el 127.0.0.1 del anfitrión.
+
+x-app: &app
+  image: tor-osint:local
+  build:
+    context: .
+    dockerfile: docker/Dockerfile
+  # Mismo UID/GID que tu usuario para poder escribir en ./data y ./results.
+  user: "${TOR_OSINT_UID:-1000}:${TOR_OSINT_GID:-1000}"
+  volumes:
+    - ./data:/work/data
+    - ./results:/work/results
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 128
+  mem_limit: 1g
 
 services:
-  tor:
-    build: ./docker/tor
-    restart: unless-stopped
-    networks: [tornet]
-    volumes:
-      - tor-data:/var/lib/tor
-
   web:
-    build:
-      context: .
-      dockerfile: docker/Dockerfile
+    <<: *app
     command: ["web", "--container", "--port", "8765", "--public-port", "${TOR_OSINT_PORT:-8765}"]
-    depends_on:
-      tor:
-        condition: service_healthy
+    environment:
+      # Opcional: clave fija de al menos 16 caracteres. Sin ella se genera una por arranque.
+      TOR_OSINT_WEB_TOKEN: "${TOR_OSINT_WEB_TOKEN:-}"
     restart: unless-stopped
-    # Mismo UID/GID que tu usuario para poder escribir en ./data y ./results.
-    user: "${TOR_OSINT_UID:-1000}:${TOR_OSINT_GID:-1000}"
     ports:
       - "127.0.0.1:${TOR_OSINT_PORT:-8765}:8765"
-    networks: [tornet]
-    volumes:
-      - ./data:/work/data
-      - ./results:/work/results
-    read_only: true
-    tmpfs: [/tmp]
-    cap_drop: [ALL]
-    security_opt: ["no-new-privileges:true"]
+    networks: [local]
+    dns: [127.0.0.1]  # sin resolución de nombres externos
+    healthcheck:
+      # La hoja de estilos es lo único que se sirve sin sesión.
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as u; u.urlopen('http://127.0.0.1:8765/static/style.css', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
 
   cli:
-    build:
-      context: .
-      dockerfile: docker/Dockerfile
+    <<: *app
     profiles: [cli]
-    user: "${TOR_OSINT_UID:-1000}:${TOR_OSINT_GID:-1000}"
+    network_mode: none
+
+  # Consultas a proveedores: único servicio de la aplicación con salida a Internet. La aplicación solo conecta con los proveedores
+  # registrados; Docker no filtra por destino (ver docs/PASSIVE_OSINT.md).
+  query:
+    <<: *app
+    profiles: [query]
+    environment:
+      TOR_OSINT_PROVIDERS: "${TOR_OSINT_PROVIDERS:-crtsh,internet_archive,rdap,gdelt}"
+    networks: [salida]
+
+  # Visitas a fuentes onion. Su única red es interna: solo puede salir a través de Tor.
+  crawl:
+    <<: *app
+    profiles: [tor]
+    environment:
+      TOR_SOCKS: tor:9050
     depends_on:
       tor:
         condition: service_healthy
     networks: [tornet]
+
+  # Cliente Tor. El puerto SOCKS no se publica en el anfitrión.
+  tor:
+    build: ./docker/tor
+    profiles: [tor]
+    restart: unless-stopped
+    networks: [tornet, salida]
     volumes:
-      - ./data:/work/data
-      - ./results:/work/results
-    read_only: true
-    tmpfs: [/tmp]
+      - tor-data:/var/lib/tor
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
 
 networks:
-  tornet: {}
+  # Sin enmascaramiento (NAT), los contenedores no reciben respuesta de Internet, pero el
+  # puerto publicado en loopback sigue funcionando. "internal: true" impediría publicarlo.
+  local:
+    driver_opts:
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+  salida: {}
+  tornet:
+    internal: true
 
 volumes:
   tor-data: {}

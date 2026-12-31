@@ -1,43 +1,47 @@
 # Contribuir
 
-¡Gracias por el interés! Antes de proponer cambios, ten en cuenta el alcance del proyecto.
+Gracias por el interés. Antes de proponer cambios, ten en cuenta el alcance.
 
 ## Alcance (no negociable)
 
-tor-osint trabaja **solo** con fuentes `.onion` que el analista define explícitamente, una
-petición por fuente y sin interactuar con ellas. No se aceptarán cambios que añadan:
+tor-osint es **pasiva por defecto**; Tor es un modo explícito sobre fuentes registradas. No se aceptan cambios que añadan:
 
-- descubrimiento de servicios `.onion` o crawling recursivo;
-- seguimiento automático de enlaces;
-- autenticación, uso de credenciales, bypass de controles o explotación;
-- interacción con servicios (formularios, compras, mensajes);
-- consultas externas automáticas (el enriquecimiento debe ser a partir de ficheros locales);
-- ejecución o renderizado de contenido descargado.
+- conexiones con objetivos fuera del modo Tor, o con servicios onion no registrados;
+- descubrimiento de servicios, crawling recursivo o seguimiento de enlaces;
+- autenticación, formularios, fuerza bruta o explotación;
+- consultas externas activadas por defecto;
+- ejecución o renderizado de contenido importado.
 
-## Entorno de desarrollo
+Un proveedor nuevo necesita una justificación en la PR: qué datos ya publicados ofrece y por qué
+consultarlo no hace que visite el objetivo.
+
+## Entorno
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
-pytest
-ruff check . && ruff format --check .
-tor-osint web   # interfaz en http://127.0.0.1:8765/
+make install
+make check
+pre-commit install
 ```
 
-Los tests **no necesitan Tor ni red**: el HTTP se simula con `tests/conftest.py`
-(`FakeSession`, `make_onion()` para generar direcciones v3 válidas).
+Los tests no usan la red: `conftest.py` hace fallar cualquier conexión externa. Usa siempre datos
+ficticios (`example.com`, `203.0.113.0/24`), nunca los de una investigación.
 
 ## Reglas de código
 
-- Contenido remoto = no confiable. En el frontend, nunca `innerHTML` (hay un test que lo impide).
-- SQL siempre parametrizado; nada de interpolar valores del usuario.
-- Cada funcionalidad nueva con tests; cada error corregido con un test que lo reproduzca.
-- Sin dependencias nuevas de ejecución salvo que sean imprescindibles y estén bien mantenidas.
-- Docstrings en las funciones públicas y type hints donde aporten valor.
-- Mensajes de commit al estilo [Conventional Commits](https://www.conventionalcommits.org/)
-  (`feat:`, `fix:`, `docs:`, `test:`…).
+- Toda conexión saliente pasa por `provider_client.py` o `tor.py`. `test_architecture.py` lo comprueba.
+- Contenido importado = no confiable. En el frontend, nunca `innerHTML`.
+- SQL parametrizado; sin consultas dentro de bucles si basta una.
+- Los ficheros de salida se escriben con `fsutil.write_atomic`.
+- Las regex sobre contenido importado deben tener coste lineal: añade el caso a `test_performance.py`.
+- Cada error corregido lleva un test que lo reproduzca.
+- Sin dependencias nuevas de ejecución salvo que sean imprescindibles.
+- Commits al estilo [Conventional Commits](https://www.conventionalcommits.org/).
+
+Si cambias dependencias, ejecuta `make lock`. Si cambias el esquema, sube `SCHEMA_VERSION` y añade un test
+de migración.
 
 ## Pull requests
 
-Rellena la plantilla, mantén el PR acotado a un cambio y asegúrate de que el CI está en verde.
-Si el cambio afecta a la seguridad, explica el riesgo y cómo lo has probado.
+Rellena la plantilla, limita la PR a un cambio y espera al CI en verde. Las decisiones de diseño se
+registran en [docs/DECISIONS.md](docs/DECISIONS.md).

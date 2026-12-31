@@ -19,7 +19,7 @@ body:
     id: scope
     attributes:
       label: Alcance
-      description: tor-osint trabaja solo con fuentes explícitas y sin interacción. Ver CONTRIBUTING.md.
+      description: tor-osint es pasivo por defecto. Ver CONTRIBUTING.md.
       options:
-        - label: La propuesta no añade descubrimiento de servicios, crawling recursivo, autenticación, interacción con servicios ni consultas externas automáticas.
+        - label: La propuesta no contacta con objetivos fuera del modo Tor, no descubre servicios y no añade consultas externas activadas por defecto.
           required: true

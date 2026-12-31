@@ -2,12 +2,13 @@
 
 import { appendAll, h } from "./core.js";
 import {
-  renderAudit, renderChanges, renderDiff, renderGraph, renderWatch,
+  renderAudit, renderChanges, renderDiff, renderGraph, renderTimeline, renderWatch,
 } from "./research.js";
-import { pollCrawl, refreshAlertCount } from "./status.js";
+import { renderSourceHistory, renderSources } from "./sources.js";
+import { pollCollect, refreshStatus } from "./status.js";
 import {
   renderDuplicates, renderExport, renderIocs, renderNotFound, renderPage, renderPages,
-  renderPanel, renderRelated, renderSearch, renderSources,
+  renderPanel, renderRelated, renderSearch, renderSettings,
 } from "./views.js";
 
 const view = document.getElementById("view");
@@ -15,6 +16,9 @@ const view = document.getElementById("view");
 const routes = {
   panel: renderPanel,
   sources: renderSources,
+  source: renderSourceHistory,
+  timeline: renderTimeline,
+  settings: renderSettings,
   changes: renderChanges,
   diff: renderDiff,
   pages: renderPages,
@@ -30,7 +34,7 @@ const routes = {
 };
 
 // Vistas de detalle que resaltan la pestaña de su sección.
-const navAlias = { page: "pages", related: "iocs", diff: "changes", audit: "export" };
+const navAlias = { page: "pages", related: "iocs", diff: "changes", audit: "export", source: "sources" };
 
 function parseHash() {
   const raw = location.hash.replace(/^#\/?/, "") || "panel";
@@ -55,10 +59,18 @@ async function router() {
   } catch (err) {
     view.replaceChildren(h("h1", {}, "Error"), h("p", { class: "error" }, err.message));
   }
+  // Título propio por vista: es lo que anuncia el lector de pantalla y lo que ve el historial.
+  document.title = `${view.querySelector("h1")?.textContent || "tor-osint"} · tor-osint`;
   view.focus({ preventScroll: true });
 }
 
 window.addEventListener("hashchange", router);
 router();
-pollCrawl();
-refreshAlertCount();
+pollCollect();
+refreshStatus();
+
+// El router usa el hash, así que el enlace de salto mueve el foco sin cambiar de vista.
+document.getElementById("skip-link").addEventListener("click", (ev) => {
+  ev.preventDefault();
+  view.focus();
+});

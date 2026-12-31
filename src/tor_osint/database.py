@@ -5,8 +5,10 @@ from __future__ import annotations
 import getpass
 import json
 import logging
+import os
 import sqlite3
 from collections.abc import Iterable, Sequence
+from contextlib import closing, suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,10 +16,11 @@ from typing import Any
 
 from .dedup import simhash
 from .ioc import Ioc
+from .sources import is_valid_onion_url
 
 log = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS pages (
@@ -127,6 +130,39 @@ CREATE TABLE IF NOT EXISTS cve_info (
     published TEXT,
     imported_at TEXT NOT NULL
 );
+
+-- v4: registro de fuentes. 'provider' = consulta guardada (proveedor + indicador, o
+-- 'tor' + URL onion);
+-- 'reference' = origen de documentos importados a mano: nunca se contacta.
+CREATE TABLE IF NOT EXISTS sources (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL CHECK (kind IN ('provider', 'reference')),
+    name TEXT NOT NULL UNIQUE,
+    provider TEXT,
+    locator TEXT,
+    category TEXT,
+    reliability TEXT NOT NULL DEFAULT 'F' CHECK (reliability IN ('A','B','C','D','E','F')),
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'retired')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_run_at TEXT,
+    last_result TEXT,
+    CHECK ((kind = 'provider') = (provider IS NOT NULL)),
+    UNIQUE (provider, locator)
+);
+
+-- v4: historial de coincidencias. Una fila por versión en la que se vio el IOC; a
+-- diferencia de 'iocs' (estado actual), no se borra cuando el IOC desaparece.
+CREATE TABLE IF NOT EXISTS ioc_sightings (
+    type TEXT NOT NULL,
+    normalized_value TEXT NOT NULL,
+    page_id INTEGER NOT NULL REFERENCES pages(id) ON DELETE CASCADE,
+    snapshot_id INTEGER NOT NULL REFERENCES snapshots(id) ON DELETE CASCADE,
+    seen_at TEXT NOT NULL,
+    PRIMARY KEY (normalized_value, type, page_id, snapshot_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_sightings_snapshot ON ioc_sightings(snapshot_id);
+CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action, id);
 """
 
 FTS_SCHEMA = """
@@ -164,64 +200,157 @@ def has_fts(conn: sqlite3.Connection) -> bool:
     return row is not None
 
 
-def _migrate(conn: sqlite3.Connection) -> None:
-    """Aplica el esquema y migra bases de datos anteriores (v1/v2) a v3."""
-    previous = conn.execute("PRAGMA user_version").fetchone()[0]
-    conn.executescript(SCHEMA)
-    if "simhash" not in _columns(conn, "pages"):
-        conn.execute("ALTER TABLE pages ADD COLUMN simhash TEXT")
+def _run_script(conn: sqlite3.Connection, script: str) -> None:
+    """Ejecuta ``script`` sentencia a sentencia: ``executescript`` haría COMMIT implícito."""
+    statement = ""
+    for line in script.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            conn.execute(statement)
+            statement = ""
 
-    fts_created = False
+
+def _add_column(conn: sqlite3.Connection, table: str, column: str, definition: str) -> None:
+    if column not in _columns(conn, table):
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
+def _migrate(conn: sqlite3.Connection, previous: int) -> None:
+    """Crea el esquema o migra desde v1-v3. Se ejecuta dentro de una única transacción."""
+    _run_script(conn, SCHEMA)
+    _add_column(conn, "pages", "simhash", "TEXT")
+    _add_column(conn, "pages", "source_id", "INTEGER REFERENCES sources(id) ON DELETE SET NULL")
+    _add_column(conn, "watchlist", "archived_at", "TEXT")
+
     if not has_fts(conn):
         try:
-            conn.executescript(FTS_SCHEMA)
-            fts_created = True
+            _run_script(conn, FTS_SCHEMA)
+            conn.execute("INSERT INTO pages_fts(pages_fts) VALUES ('rebuild')")
         except sqlite3.OperationalError:
             log.warning("SQLite sin FTS5: la búsqueda usará LIKE")
-    if fts_created:
-        conn.execute("INSERT INTO pages_fts(pages_fts) VALUES ('rebuild')")
 
-    if previous < SCHEMA_VERSION:
-        # Páginas anteriores al historial: se crea un snapshot inicial y su SimHash.
-        rows = conn.execute(
+    # Páginas anteriores al historial (v1/v2): snapshot inicial y SimHash.
+    rows = conn.execute(
+        """
+        SELECT p.* FROM pages p
+        WHERE NOT EXISTS (SELECT 1 FROM snapshots s WHERE s.page_id = p.id)
+        """
+    ).fetchall()
+    for row in rows:
+        _insert_snapshot(
+            conn,
+            row["id"],
+            row["fetched_at"],
+            row["status"],
+            row["title"],
+            row["text"] or "",
+            row["content_hash"] or "",
+            row["iocs_json"],
+            None,
+        )
+    for row in conn.execute("SELECT id, text FROM pages WHERE simhash IS NULL").fetchall():
+        conn.execute(
+            "UPDATE pages SET simhash = ? WHERE id = ?", (simhash(row["text"] or ""), row["id"])
+        )
+
+    # v4: las fuentes antiguas pasan al registro, en pausa: migrar no debe reactivar visitas.
+    # Después se reconstruye el historial de coincidencias.
+    now = utc_now()
+    for row in conn.execute(
+        "SELECT source, MIN(fetched_at) AS since FROM pages WHERE source_id IS NULL GROUP BY source"
+    ).fetchall():
+        onion = is_valid_onion_url(row["source"])
+        cur = conn.execute(
             """
-            SELECT p.* FROM pages p
-            WHERE NOT EXISTS (SELECT 1 FROM snapshots s WHERE s.page_id = p.id)
-            """
-        ).fetchall()
-        for row in rows:
-            _insert_snapshot(
-                conn,
-                row["id"],
-                row["fetched_at"],
-                row["status"],
-                row["title"],
-                row["text"] or "",
-                row["content_hash"] or "",
-                row["iocs_json"],
-                None,
-            )
-        for row in conn.execute("SELECT id, text FROM pages WHERE simhash IS NULL").fetchall():
-            conn.execute(
-                "UPDATE pages SET simhash = ? WHERE id = ?", (simhash(row["text"] or ""), row["id"])
-            )
-        if rows:
-            log.info(
-                "Migración v%s -> v%s: %d snapshots iniciales", previous, SCHEMA_VERSION, len(rows)
-            )
+            INSERT INTO sources (kind, name, provider, locator, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "provider" if onion else "reference",
+                row["source"],
+                "tor" if onion else None,
+                row["source"],
+                "paused" if onion else "retired",
+                row["since"],
+                now,
+            ),
+        )
+        conn.execute(
+            "UPDATE pages SET source_id = ? WHERE source_id IS NULL AND source = ?",
+            (cur.lastrowid, row["source"]),
+        )
+    for row in conn.execute(
+        "SELECT id, page_id, fetched_at, iocs_json FROM snapshots WHERE iocs_json IS NOT NULL"
+    ).fetchall():
+        _insert_sightings(conn, row["page_id"], row["id"], row["fetched_at"], row["iocs_json"])
     conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    if previous:
+        log.warning("Base de datos migrada de v%s a v%s", previous, SCHEMA_VERSION)
+
+
+def _user_version(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def _backup(conn: sqlite3.Connection, path: Path, version: int) -> None:
+    """Copia consistente (API de backup de SQLite) antes de migrar."""
+    target = path.with_name(f"{path.name}.v{version}.bak")
+    if target.exists():
+        return
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    os.close(fd)
+    with closing(sqlite3.connect(str(target))) as copy:
+        conn.backup(copy)
+    log.warning("Copia previa a la migración: %s", target)
 
 
 def connect(path: Path | str) -> sqlite3.Connection:
-    """Abre (o crea) la base de datos, aplica el esquema y migra versiones anteriores."""
-    if str(path) != ":memory:":
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
+    """Abre (o crea) la base de datos y migra versiones anteriores.
+
+    Con el esquema al día no escribe nada: abrir para leer no compite por el bloqueo.
+    """
+    on_disk = str(path) != ":memory:"
+    if on_disk:
+        file = Path(path)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        if not file.exists():
+            with suppress(FileExistsError):
+                os.close(os.open(file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        elif os.name == "posix" and file.stat().st_mode & 0o077:
+            with suppress(OSError):  # p. ej. volumen montado con otro propietario
+                file.chmod(0o600)
     conn = sqlite3.connect(str(path), timeout=10)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON")
-    with conn:
-        _migrate(conn)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        version = _user_version(conn)
+        if version > SCHEMA_VERSION:
+            raise ValueError(
+                f"la base de datos es de una versión posterior (v{version}); "
+                f"esta versión de tor-osint admite hasta v{SCHEMA_VERSION}"
+            )
+        if version < SCHEMA_VERSION:
+            has_data = conn.execute("SELECT 1 FROM sqlite_master WHERE name='pages'").fetchone()
+            if on_disk and has_data:
+                _backup(conn, Path(path), version)
+            conn.execute("BEGIN IMMEDIATE")
+            with conn:
+                if _user_version(conn) < SCHEMA_VERSION:  # otro proceso pudo adelantarse
+                    _migrate(conn, version if has_data else 0)
+    except BaseException:
+        conn.close()
+        raise
     return conn
+
+
+def check_integrity(conn: sqlite3.Connection) -> list[str]:
+    """Problemas de integridad del fichero y de las claves foráneas (vacío si no hay)."""
+    problems = [r[0] for r in conn.execute("PRAGMA integrity_check") if r[0] != "ok"]
+    problems += [
+        f"clave foránea rota en {r[0]} (fila {r[1]}) hacia {r[2]}"
+        for r in conn.execute("PRAGMA foreign_key_check")
+    ]
+    return problems
 
 
 # --- auditoría ---------------------------------------------------------------
@@ -244,11 +373,17 @@ def audit(conn: sqlite3.Connection, action: str, **details: Any) -> None:
         )
 
 
-def audit_entries(conn: sqlite3.Connection, limit: int = 100) -> list[sqlite3.Row]:
-    """Últimas entradas del registro de auditoría."""
+def audit_entries(
+    conn: sqlite3.Connection, limit: int = 100, network: bool = False
+) -> list[sqlite3.Row]:
+    """Últimas entradas del registro; con ``network``, solo la actividad externa."""
     return conn.execute(
-        "SELECT id, at, actor, action, details_json FROM audit_log ORDER BY id DESC LIMIT ?",
-        (limit,),
+        """
+        SELECT id, at, actor, action, details_json FROM audit_log
+        WHERE NOT ? OR action LIKE 'provider.%' OR action LIKE 'tor.%'
+        ORDER BY id DESC LIMIT ?
+        """,
+        (network, limit),
     ).fetchall()
 
 
@@ -269,6 +404,7 @@ class PageRecord:
     iocs: list[Ioc] = field(default_factory=list)
     fetched_at: str = field(default_factory=utc_now)
     raw_sha256: str | None = None
+    source_id: int | None = None
 
 
 def _group_iocs(iocs: list[Ioc]) -> dict[str, list[str]]:
@@ -304,6 +440,22 @@ def _insert_snapshot(
     return int(cur.lastrowid or 0)
 
 
+def _insert_sightings(
+    conn: sqlite3.Connection, page_id: int, snapshot_id: int, seen_at: str, iocs_json: str
+) -> None:
+    conn.executemany(
+        """
+        INSERT OR IGNORE INTO ioc_sightings (type, normalized_value, page_id, snapshot_id, seen_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        [
+            (ioc_type, value, page_id, snapshot_id, seen_at)
+            for ioc_type, values in json.loads(iocs_json).items()
+            for value in values
+        ],
+    )
+
+
 def store_page(conn: sqlite3.Connection, page: PageRecord) -> int:
     """Inserta o actualiza una página (deduplicación por URL), su snapshot y sus IOCs.
 
@@ -314,8 +466,8 @@ def store_page(conn: sqlite3.Connection, page: PageRecord) -> int:
         conn.execute(
             """
             INSERT INTO pages (url, source, fetched_at, status, title, text,
-                               content_hash, links_json, iocs_json, simhash)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                               content_hash, links_json, iocs_json, simhash, source_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(url) DO UPDATE SET
                 source=excluded.source,
                 fetched_at=excluded.fetched_at,
@@ -325,7 +477,8 @@ def store_page(conn: sqlite3.Connection, page: PageRecord) -> int:
                 content_hash=excluded.content_hash,
                 links_json=excluded.links_json,
                 iocs_json=excluded.iocs_json,
-                simhash=excluded.simhash
+                simhash=excluded.simhash,
+                source_id=excluded.source_id
             """,
             (
                 page.url,
@@ -338,10 +491,11 @@ def store_page(conn: sqlite3.Connection, page: PageRecord) -> int:
                 json.dumps(page.links, ensure_ascii=False),
                 iocs_json,
                 simhash(page.text),
+                page.source_id,
             ),
         )
         page_id = conn.execute("SELECT id FROM pages WHERE url = ?", (page.url,)).fetchone()[0]
-        _insert_snapshot(
+        snapshot_id = _insert_snapshot(
             conn,
             page_id,
             page.fetched_at,
@@ -352,8 +506,9 @@ def store_page(conn: sqlite3.Connection, page: PageRecord) -> int:
             iocs_json,
             page.raw_sha256,
         )
+        _insert_sightings(conn, page_id, snapshot_id, page.fetched_at, iocs_json)
         # Los IOCs que ya no están en la versión actual de la página dejan de correlacionarse;
-        # los que siguen presentes conservan su first_seen.
+        # los que siguen presentes conservan su first_seen, y los que reaparecen lo recuperan.
         current = {(i.type, i.normalized) for i in page.iocs}
         stale = [
             (row["id"],)
@@ -376,11 +531,22 @@ def store_page(conn: sqlite3.Connection, page: PageRecord) -> int:
                 for i in page.iocs
             ],
         )
+        conn.execute(
+            """
+            UPDATE iocs SET first_seen = (
+                SELECT MIN(s.seen_at) FROM ioc_sightings s
+                WHERE s.normalized_value = iocs.normalized_value AND s.type = iocs.type
+                  AND s.page_id = iocs.page_id
+            )
+            WHERE page_id = ? AND first_seen = ?
+            """,
+            (page_id, page.fetched_at),
+        )
     return int(page_id)
 
 
 def latest_snapshot_for_url(conn: sqlite3.Connection, url: str) -> sqlite3.Row | None:
-    """Último snapshot de la página con esa URL (antes de un nuevo crawl), o ``None``."""
+    """Último snapshot de la página con esa URL (antes de guardar una versión nueva), o ``None``."""
     return conn.execute(
         """
         SELECT s.* FROM snapshots s JOIN pages p ON p.id = s.page_id
@@ -426,25 +592,85 @@ def ioc_type_counts(conn: sqlite3.Connection) -> list[tuple[str, int, int]]:
 
 
 def ioc_values(
-    conn: sqlite3.Connection, ioc_type: str | None = None, limit: int | None = None
+    conn: sqlite3.Connection,
+    ioc_type: str | None = None,
+    limit: int | None = None,
+    *,
+    match: str | None = None,
+    min_pages: int = 1,
+    since: str | None = None,
+    until: str | None = None,
+    source_id: int | None = None,
+    tag: str | None = None,
 ) -> list[sqlite3.Row]:
-    """Valores de IOC agregados: tipo, valor, nº de páginas, primera y última vez visto."""
+    """Valores de IOC agregados, con filtros opcionales.
+
+    ``match`` busca una subcadena literal; ``since``/``until`` son fechas ISO aplicadas a la
+    última y a la primera vez visto; ``source_id`` y ``tag`` limitan a una fuente o etiqueta.
+    """
+    where: list[str] = []
+    params: list[Any] = []
     types = expand_ioc_types(ioc_type)
-    where, params = "", []
     if types:
-        where = f"WHERE type IN ({','.join('?' * len(types))})"
+        where.append(f"i.type IN ({','.join('?' * len(types))})")
         params.extend(types)
+    if match:
+        where.append("instr(lower(i.normalized_value), ?) > 0")
+        params.append(match.lower())
+    if source_id is not None:
+        where.append("i.page_id IN (SELECT id FROM pages WHERE source_id = ?)")
+        params.append(source_id)
+    if tag:
+        where.append(
+            "i.normalized_value IN (SELECT target FROM tags WHERE target_type = 'ioc' AND tag = ?)"
+        )
+        params.append(tag)
+    having = ["COUNT(DISTINCT i.page_id) >= ?"]
+    params_having: list[Any] = [min_pages]
+    if since:
+        having.append("MAX(i.last_seen) >= ?")
+        params_having.append(since)
+    if until:
+        having.append("substr(MIN(i.first_seen), 1, ?) <= ?")
+        params_having.extend([len(until), until])
     sql = f"""
-        SELECT type, normalized_value AS value, COUNT(DISTINCT page_id) AS pages,
-               MIN(first_seen) AS first_seen, MAX(last_seen) AS last_seen
-        FROM iocs {where}
-        GROUP BY type, normalized_value
-        ORDER BY pages DESC, type, value
-    """  # noqa: S608 - solo se interpolan marcadores "?"
+        SELECT i.type, i.normalized_value AS value, COUNT(DISTINCT i.page_id) AS pages,
+               MIN(i.first_seen) AS first_seen, MAX(i.last_seen) AS last_seen
+        FROM iocs i {"WHERE " + " AND ".join(where) if where else ""}
+        GROUP BY i.type, i.normalized_value
+        HAVING {" AND ".join(having)}
+        ORDER BY pages DESC, i.type, value
+    """  # noqa: S608 - solo se interpolan literales fijos y marcadores "?"
+    params += params_having
     if limit is not None:
         sql += " LIMIT ?"
         params.append(limit)
     return conn.execute(sql, params).fetchall()
+
+
+def ioc_history(
+    conn: sqlite3.Connection, normalized_values: Iterable[str], limit: int = 200
+) -> list[sqlite3.Row]:
+    """Historial de coincidencias: cada versión de página en la que se vio el IOC.
+
+    ``current`` indica si sigue presente en la última versión de esa página.
+    """
+    values = list(dict.fromkeys(normalized_values))
+    if not values:
+        return []
+    marks = ",".join("?" * len(values))
+    return conn.execute(
+        f"""
+        SELECT s.type, s.normalized_value AS value, s.seen_at, s.snapshot_id, s.page_id,
+               p.url, p.title,
+               EXISTS (SELECT 1 FROM iocs i WHERE i.page_id = s.page_id AND i.type = s.type
+                       AND i.normalized_value = s.normalized_value) AS current
+        FROM ioc_sightings s JOIN pages p ON p.id = s.page_id
+        WHERE s.normalized_value IN ({marks})
+        ORDER BY s.snapshot_id DESC LIMIT ?
+        """,  # noqa: S608 - solo se interpolan marcadores "?"
+        [*values, limit],
+    ).fetchall()
 
 
 def pages_for_ioc(conn: sqlite3.Connection, normalized_values: Iterable[str]) -> list[sqlite3.Row]:
@@ -463,12 +689,6 @@ def pages_for_ioc(conn: sqlite3.Connection, normalized_values: Iterable[str]) ->
         """,  # noqa: S608 - solo se interpolan marcadores "?"
         values,
     ).fetchall()
-
-
-def discovered_onions(conn: sqlite3.Connection, known: Iterable[str]) -> list[sqlite3.Row]:
-    """URLs .onion vistas en páginas que no están entre las fuentes ``known``."""
-    known_set = set(known)
-    return [row for row in ioc_values(conn, "onion") if row["value"] not in known_set]
 
 
 def list_pages(conn: sqlite3.Connection, limit: int = 50, offset: int = 0) -> list[sqlite3.Row]:

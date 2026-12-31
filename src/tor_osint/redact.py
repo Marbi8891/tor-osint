@@ -23,10 +23,10 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
         f"-----{REDACTED} PRIVATE KEY-----",
     ),
     # Credenciales embebidas en URLs: scheme://user:pass@host
-    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/:@]+:[^\s/@]+@"), rf"\1{REDACTED}@"),
+    (re.compile(r"(?i)\b([a-z][a-z0-9+.-]{0,30}://)[^\s/:@]+:[^\s/@]+@"), rf"\1{REDACTED}@"),
     # Combos email:password / email;password / email|password
     (
-        re.compile(r"(\b[\w.%+-]+@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,63})([:;|])(?!//)\S+"),
+        re.compile(r"(\b[\w.%+-]{1,64}@[\w-]+(?:\.[\w-]+)*\.[A-Za-z]{2,63})([:;|])(?!//)\S+"),
         rf"\1\2{REDACTED}",
     ),
     # Cabeceras "Bearer <token>".
@@ -48,8 +48,12 @@ _PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), REDACTED),  # Google API key
     (re.compile(r"\b[sr]k_(?:live|test)_[0-9A-Za-z]{16,}\b"), REDACTED),  # Stripe
     (re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b"), REDACTED),  # claves tipo sk-...
-    (re.compile(r"\beyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]{8,}\b"), REDACTED),  # JWT
+    (re.compile(r"(?<![\w-])eyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]{8,}\b"), REDACTED),  # JWT
 ]
+
+
+# Los cuantificadores previos a un delimitador están acotados o anclados al inicio del tramo:
+# sin eso, el coste es cuadrático con texto hostil (ver tests/test_performance.py).
 
 
 def redact(text: str) -> str:

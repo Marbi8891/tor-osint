@@ -1,23 +1,18 @@
 """Historial, cambios, FTS5, SimHash, HTML crudo, auditoría y migración desde v2."""
 
 import gzip
-import json
+import os
 import sqlite3
 import stat
 
 import pytest
 
-from conftest import FakeResponse, FakeSession, make_onion
 from tor_osint.changes import diff_latest, diff_snapshots, page_history, recent_changes
-from tor_osint.config import Config
-from tor_osint.crawler import crawl, save_raw
-from tor_osint.database import PageRecord, audit_entries, connect, has_fts, store_page
+from tor_osint.collect import save_raw
+from tor_osint.database import SCHEMA_VERSION, PageRecord, connect, has_fts, store_page
 from tor_osint.dedup import content_hash, find_near_duplicates, hamming, simhash
 from tor_osint.ioc import Ioc
 from tor_osint.search import HL_END, HL_START, fts_query, search_fts
-from tor_osint.tor import TorClient
-
-A = f"http://{make_onion('hist-a')}.onion/"
 
 
 def record(text, url="http://a.onion/", title="t", status=200, iocs=None, **kw):
@@ -77,42 +72,16 @@ def test_recent_changes_only_lists_changed_pages(conn):
     assert changes[0]["kinds"] == ["contenido"]
 
 
-def test_crawl_reports_new_and_changed(conn):
-    body = {"v": b"<title>T</title><p>version uno</p>"}
-
-    def client():
-        session = FakeSession({A: FakeResponse(body=body["v"])})
-        return TorClient(Config(), session=session, sleep=lambda s: None)
-
-    first = crawl([A], client(), conn, 10)
-    assert first.new == [A] and first.changed == []
-    second = crawl([A], client(), conn, 10)
-    assert second.new == [] and second.changed == []
-    body["v"] = b"<title>T</title><p>version dos</p>"
-    third = crawl([A], client(), conn, 10)
-    assert third.changed == [(A, ["contenido"])]
-
-
 # --- HTML crudo opcional ---------------------------------------------------------------
 
 
 def test_save_raw_is_compressed_private_and_idempotent(tmp_path):
     digest = save_raw(tmp_path / "raw", b"<p>secreto user:pass</p>")
-    path = tmp_path / "raw" / f"{digest}.html.gz"
+    path = tmp_path / "raw" / f"{digest}.gz"
     assert gzip.decompress(path.read_bytes()) == b"<p>secreto user:pass</p>"
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if os.name == "posix":  # Windows no tiene permisos POSIX
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert save_raw(tmp_path / "raw", b"<p>secreto user:pass</p>") == digest
-
-
-def test_crawl_saves_raw_only_when_requested(conn, tmp_path):
-    session = FakeSession({A: FakeResponse(body=b"<p>hola</p>")})
-    client = TorClient(Config(), session=session, sleep=lambda s: None)
-    crawl([A], client, conn, 10)
-    assert not (tmp_path / "raw").exists()
-    crawl([A], client, conn, 10, raw_dir=tmp_path / "raw")
-    raw = [r["raw_sha256"] for r in page_history(conn, 1)]
-    assert raw[0] and raw[1] is None
-    assert len(list((tmp_path / "raw").iterdir())) == 1
 
 
 # --- FTS5 -------------------------------------------------------------------------------
@@ -179,14 +148,6 @@ def test_find_near_duplicates_excludes_exact(conn):
 # --- auditoría y migración ---------------------------------------------------------------
 
 
-def test_crawl_is_audited(conn):
-    session = FakeSession({A: FakeResponse(body=b"<p>x</p>")})
-    crawl([A], TorClient(Config(), session=session, sleep=lambda s: None), conn, 10)
-    entry = audit_entries(conn)[0]
-    assert entry["action"] == "crawl" and entry["actor"]
-    assert json.loads(entry["details_json"])["stored"] == 1
-
-
 def test_migration_from_v2_database(tmp_path):
     path = tmp_path / "old.db"
     old = sqlite3.connect(path)
@@ -206,10 +167,15 @@ def test_migration_from_v2_database(tmp_path):
     old.close()
 
     conn = connect(path)
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     assert len(page_history(conn, 1)) == 1  # snapshot inicial
     assert conn.execute("SELECT simhash FROM pages").fetchone()[0] != "0" * 16
     assert len(search_fts(conn, "heredado")) == 1  # índice FTS reconstruido
+    assert conn.execute("SELECT kind, status FROM sources").fetchall()[0][:] == (
+        "reference",
+        "retired",
+    )
+    assert (tmp_path / "old.db.v2.bak").exists()  # copia previa a la migración
     conn.close()
     conn = connect(path)  # reabrir no duplica snapshots
     assert len(page_history(conn, 1)) == 1

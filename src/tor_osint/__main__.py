@@ -1,7 +1,6 @@
 """Permite ejecutar ``python -m tor_osint``."""
 
-import sys
+from .cli import run
 
-from .cli import main
-
-sys.exit(main())
+if __name__ == "__main__":
+    run()

@@ -1,6 +1,6 @@
 """Watchlist local: términos e IOCs que el investigador quiere vigilar.
 
-Tras cada crawl, cada página guardada se compara con la watchlist. Se genera una
+Cada página que se guarda se compara con la watchlist. Se genera una
 alerta por (vigilancia, página, versión del contenido): si la página no cambia,
 no se repite la alerta; si cambia y sigue coincidiendo, se crea una nueva.
 Todo ocurre sobre datos locales: no hay consultas externas.
@@ -47,27 +47,37 @@ def add_watch(
     Devuelve ``(id, alertas_generadas)``. Lanza ``ValueError`` si ya existe.
     """
     normalized = normalize_watch(kind, value)
-    try:
-        with conn:
-            cur = conn.execute(
-                """
-                INSERT INTO watchlist (kind, value, normalized, label, created_at)
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (kind, value.strip(), normalized, (label or "").strip()[:100] or None, utc_now()),
-            )
-    except sqlite3.IntegrityError as exc:
-        raise ValueError("esa vigilancia ya existe") from exc
-    watch_id = int(cur.lastrowid or 0)
+    label = (label or "").strip()[:100] or None
+    with conn:
+        # Una vigilancia retirada se reactiva y conserva sus alertas anteriores.
+        row = conn.execute(
+            """
+            INSERT INTO watchlist (kind, value, normalized, label, created_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(kind, normalized) DO UPDATE SET
+                archived_at = NULL, label = COALESCE(excluded.label, label)
+            WHERE archived_at IS NOT NULL
+            RETURNING id
+            """,
+            (kind, value.strip(), normalized, label, utc_now()),
+        ).fetchall()
+    if not row:
+        raise ValueError("esa vigilancia ya existe")
+    watch_id = int(row[0][0])
     alerts = scan_all(conn, watch_id)
     audit(conn, "watch.add", watch_id=watch_id, kind=kind, value=value.strip(), alerts=alerts)
     return watch_id, alerts
 
 
 def remove_watch(conn: sqlite3.Connection, watch_id: int) -> None:
-    """Elimina una vigilancia y sus alertas."""
+    """Retira una vigilancia. Sus alertas se conservan como registro histórico."""
     with conn:
-        cur = conn.execute("DELETE FROM watchlist WHERE id = ?", (watch_id,))
+        cur = conn.execute(
+            "UPDATE watchlist SET archived_at = ? WHERE id = ? AND archived_at IS NULL",
+            (utc_now(), watch_id),
+        )
+        # Las pendientes dejan de reclamar atención, pero siguen en el historial.
+        conn.execute("UPDATE alerts SET acknowledged = 1 WHERE watch_id = ?", (watch_id,))
     if cur.rowcount == 0:
         raise ValueError("vigilancia no encontrada")
     audit(conn, "watch.remove", watch_id=watch_id)
@@ -81,6 +91,7 @@ def list_watches(conn: sqlite3.Connection) -> list[sqlite3.Row]:
                COUNT(a.id) AS alerts,
                COALESCE(SUM(a.acknowledged = 0), 0) AS open_alerts
         FROM watchlist w LEFT JOIN alerts a ON a.watch_id = w.id
+        WHERE w.archived_at IS NULL
         GROUP BY w.id ORDER BY w.id
         """
     ).fetchall()
@@ -99,10 +110,10 @@ def scan_page(conn: sqlite3.Connection, page_id: int, watch_id: int | None = Non
     ).fetchone()
     if page is None:
         return 0
-    query, params = "SELECT * FROM watchlist", ()
-    if watch_id is not None:
-        query, params = "SELECT * FROM watchlist WHERE id = ?", (watch_id,)
-    watches = conn.execute(query, params).fetchall()
+    watches = conn.execute(
+        "SELECT * FROM watchlist WHERE archived_at IS NULL AND (? IS NULL OR id = ?)",
+        (watch_id, watch_id),
+    ).fetchall()
     if not watches:
         return 0
     folded = fold(f"{page['title'] or ''}\n{page['text'] or ''}")

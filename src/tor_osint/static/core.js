@@ -104,9 +104,17 @@ export function highlighted(snippet) {
   return out;
 }
 
+let fieldId = 0;
+
+/** Control con etiqueta visible asociada por id (envolver un select mezclaría sus opciones). */
+export function field(label, control) {
+  control.id ||= `field-${++fieldId}`;
+  return h("div", { class: "field" }, h("label", { for: control.id }, label), control);
+}
+
 export function table(headers, rows, emptyText = "Sin datos.") {
   if (!rows.length) return h("p", { class: "empty panel" }, emptyText);
-  return h("div", { class: "table-wrap" },
+  return h("div", { class: "table-wrap", tabindex: 0, role: "region", "aria-label": "Tabla de datos" },
     h("table", {},
       h("thead", {}, h("tr", {}, headers.map((hd) =>
         h("th", { class: [hd.num ? "num" : "", hd.cls || ""].join(" ").trim() || null, scope: "col" }, hd.label ?? hd)))),
@@ -143,6 +151,26 @@ export async function api(path, { method = "GET", body } = {}) {
   try { data = await res.json(); } catch { /* respuesta vacía */ }
   if (!res.ok) throw new Error((data && data.error) || `HTTP ${res.status}`);
   return data;
+}
+
+/** Exporta por POST (genera evidencias, no puede ser un GET) y descarga el resultado. */
+export async function download(body) {
+  try {
+    const res = await fetch("/api/export", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error((await res.json()).error || `HTTP ${res.status}`);
+    const name = /filename="([^"]+)"/.exec(res.headers.get("Content-Disposition") || "")?.[1] || "export";
+    const url = URL.createObjectURL(await res.blob());
+    h("a", { href: url, download: name }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    toast(`${name} generado y registrado en el manifiesto`);
+  } catch (err) {
+    toast(err.message, true);
+  }
 }
 
 /** Ejecuta una acción POST mostrando el resultado; devuelve la respuesta o null. */

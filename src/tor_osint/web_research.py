@@ -14,7 +14,7 @@ from contextlib import AbstractContextManager
 from dataclasses import asdict
 from typing import Any
 
-from .changes import diff_latest, diff_snapshots, page_history, recent_changes
+from .changes import diff_latest, diff_snapshots, page_history, recent_changes, timeline
 from .config import Config
 from .custody import verify_manifest
 from .database import audit, audit_entries
@@ -85,9 +85,15 @@ class ResearchApi:
     # --- historial y cambios --------------------------------------------------------
 
     def changes(self, query: Query) -> dict[str, Any]:
-        """Páginas que cambiaron en su último crawl."""
+        """Páginas que cambiaron en su última versión."""
         with self.db() as conn:
             return {"items": recent_changes(conn, _qint(query, "limit", 50, 1, 500))}
+
+    def timeline(self, query: Query) -> dict[str, Any]:
+        """Cronología de la investigación."""
+        limit = _qint(query, "limit", 200, 1, 1000)
+        with self.db() as conn:
+            return {"items": timeline(conn, limit, _q(query, "kind") or None)}
 
     def history(self, page_id: int) -> dict[str, Any]:
         """Snapshots de una página."""
@@ -245,15 +251,22 @@ class ResearchApi:
                 params,
             ).fetchall()
             edges, page_ids = [], set()
-            for row in shared:
-                for (page_id,) in conn.execute(
-                    "SELECT DISTINCT page_id FROM iocs WHERE type = ? AND normalized_value = ?",
-                    (row["type"], row["value"]),
+            keys = {(row["type"], row["value"]) for row in shared}
+            marks = ",".join("?" * len(shared))
+            for row in conn.execute(
+                f"""
+                SELECT DISTINCT type, normalized_value AS value, page_id FROM iocs
+                WHERE normalized_value IN ({marks}) ORDER BY page_id
+                """,  # noqa: S608 - solo se interpolan marcadores "?"
+                [row["value"] for row in shared],
+            ):
+                page_id = row["page_id"]
+                if (row["type"], row["value"]) not in keys or (
+                    len(page_ids) >= MAX_GRAPH_PAGES and page_id not in page_ids
                 ):
-                    if len(page_ids) >= MAX_GRAPH_PAGES and page_id not in page_ids:
-                        continue
-                    page_ids.add(page_id)
-                    edges.append([f"p{page_id}", f"i:{row['type']}:{row['value']}"])
+                    continue
+                page_ids.add(page_id)
+                edges.append([f"p{page_id}", f"i:{row['type']}:{row['value']}"])
             pages = []
             if page_ids:
                 marks = ",".join("?" * len(page_ids))
@@ -276,7 +289,8 @@ class ResearchApi:
     def audit_log(self, query: Query) -> dict[str, Any]:
         """Últimas entradas del registro de auditoría."""
         with self.db() as conn:
-            rows = audit_entries(conn, _qint(query, "limit", 100, 1, 1000))
+            limit = _qint(query, "limit", 100, 1, 1000)
+            rows = audit_entries(conn, limit, _q(query, "network") == "1")
         items = []
         for row in rows:
             item = dict(row)
@@ -284,9 +298,12 @@ class ResearchApi:
             items.append(item)
         return {"items": items}
 
-    def verify(self, _body: dict[str, Any]) -> dict[str, Any]:
-        """Verifica los hashes del manifiesto de evidencias."""
-        result = verify_manifest(self.config.results_dir)
+    def verify(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Verifica hashes, cadena del manifiesto y, si se indica, un ancla externa."""
+        expected = body.get("anchor")
+        if expected is not None and not isinstance(expected, str):
+            raise ValueError("anchor debe ser texto")
+        result = verify_manifest(self.config.results_dir, expected or None)
         with self.db() as conn:
             audit(
                 conn,
@@ -294,5 +311,7 @@ class ResearchApi:
                 ok=len(result.ok),
                 modified=len(result.modified),
                 missing=len(result.missing),
+                chain_ok=not result.chain_broken_at,
+                anchor_ok=result.anchor_ok,
             )
         return {**asdict(result), "passed": result.passed}

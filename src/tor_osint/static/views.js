@@ -1,11 +1,11 @@
-/* Vistas principales: panel, fuentes, páginas, búsqueda, IOCs, relaciones,
+/* Vistas principales: panel, configuración, páginas, búsqueda, IOCs, relaciones,
  * duplicados y exportación. */
 
 import {
-  IOC_LABELS, IOC_TYPES, PAGE_SIZE, annotationsPanel, api, code, fmtDate, go, h, highlighted,
-  link, post, qs, rerender, severityBadge, statusCell, table, toast,
+  IOC_LABELS, IOC_TYPES, PAGE_SIZE, annotationsPanel, api, code, download, field, fmtDate, go, h, highlighted,
+  link, post, qs, severityBadge, statusCell, table, toast,
 } from "./core.js";
-import { crawlPanel, setAlertCount, startCrawl, torCheck } from "./status.js";
+import { setAlertCount, setNetwork } from "./status.js";
 
 function card(value, label, route, tone) {
   const inner = [h("div", { class: "value" }, String(value)), h("div", { class: "label" }, label)];
@@ -22,25 +22,21 @@ function kindsChips(kinds) {
 export async function renderPanel() {
   const s = await api("/api/summary");
   setAlertCount(s.open_alerts);
+  setNetwork(s.providers);
   return [
     h("h1", {}, "Panel"),
     h("p", { class: "lead" }, "Resumen de la base de datos local. ", h("span", { class: "mono" }, s.database)),
     h("div", { class: "cards" },
-      card(s.sources, "Fuentes configuradas", "/sources"),
+      card(s.sources, "Fuentes registradas", "/sources"),
       card(s.pages, "Páginas recopiladas", "/pages"),
       card(s.iocs_distinct, "IOCs distintos", "/iocs"),
       card(s.open_alerts, "Alertas pendientes", "/watch", s.open_alerts ? "card-alert" : ""),
       card(s.recent_changes.length, "Páginas con cambios", "/changes", s.recent_changes.length ? "card-warn" : ""),
       card(s.duplicates, "Grupos duplicados", "/duplicates")),
-    s.rejected_sources
-      ? h("p", { class: "notice", style: "margin-top:12px" },
-        `${s.rejected_sources} línea(s) de sources.txt no son URLs .onion válidas. `, link("/sources", "Revisar"))
-      : null,
     h("h2", {}, "Acciones"),
     h("div", { class: "row" },
-      h("button", { type: "button", onclick: () => torCheck(false) }, "Comprobar Tor"),
-      h("button", { type: "button", class: "secondary", onclick: () => go("/sources") }, "Ir a fuentes y crawl"),
-      h("span", { class: "muted" }, `Proxy SOCKS: ${s.socks}`)),
+      h("button", { type: "button", onclick: () => go("/sources") }, "Importar o consultar"),
+      h("button", { type: "button", class: "secondary", onclick: () => go("/timeline") }, "Ver cronología")),
     s.recent_changes.length
       ? [h("h2", {}, "Cambios recientes"),
         table(["Página", "Cambios", { label: "Fecha", cls: "hide-sm" }],
@@ -58,76 +54,13 @@ export async function renderPanel() {
             h("td", {}, link("/iocs?type=" + t.type, IOC_LABELS[t.type] || t.type)),
             h("td", { class: "num" }, String(t.distinct)),
             h("td", { class: "num" }, String(t.total)))),
-          "Sin IOCs: lanza un crawl para empezar.")),
+          "Sin IOCs: importa un documento para empezar.")),
       h("section", {},
-        h("h2", {}, "Códigos HTTP"),
+        h("h2", {}, "Origen de las páginas"),
         table(
-          ["Código", { label: "Páginas", num: true }],
-          s.status_counts.map((c) => h("tr", {}, h("td", {}, statusCell(c.status)), h("td", { class: "num" }, String(c.pages)))),
+          ["Código HTTP", { label: "Páginas", num: true }],
+          s.status_counts.map((c) => h("tr", {}, h("td", {}, c.status === null ? "importado" : statusCell(c.status)), h("td", { class: "num" }, String(c.pages)))),
           "Sin páginas todavía."))),
-  ];
-}
-
-/* ----------------------------------------------------------------- fuentes */
-
-async function addSource(url) {
-  if (await post("/api/sources", { url }, (r) => `Fuente añadida: ${r.added}`)) rerender();
-}
-
-export async function renderSources() {
-  const data = await api("/api/sources");
-  const selected = new Set();
-
-  const addForm = h("form", { class: "inline" },
-    h("input", { type: "text", name: "url", required: true, placeholder: "http://<56 caracteres>.onion/", "aria-label": "URL .onion", autocomplete: "off", spellcheck: "false" }),
-    h("button", { type: "submit" }, "Añadir fuente"));
-  addForm.addEventListener("submit", (ev) => {
-    ev.preventDefault();
-    addSource(addForm.url.value);
-  });
-
-  const crawlSelectedBtn = h("button", { type: "button", class: "secondary", disabled: true, onclick: () => startCrawl([...selected]) }, "Crawl de seleccionadas");
-  const refreshSelected = () => {
-    crawlSelectedBtn.disabled = selected.size === 0;
-    crawlSelectedBtn.textContent = selected.size ? `Crawl de seleccionadas (${selected.size})` : "Crawl de seleccionadas";
-  };
-
-  const validRows = data.valid.map((url) => h("tr", {},
-    h("td", {}, h("input", {
-      type: "checkbox", "aria-label": "Seleccionar " + url,
-      onchange: (ev) => { if (ev.target.checked) selected.add(url); else selected.delete(url); refreshSelected(); },
-    })),
-    h("td", {}, code(url))));
-
-  return [
-    h("h1", {}, "Fuentes y crawl"),
-    h("p", { class: "lead" },
-      "Solo se consultan las fuentes de ", code(data.file),
-      ". Cada fuente recibe una única petición: no se siguen enlaces."),
-    h("div", { class: "panel" },
-      h("h2", { class: "flush" }, "Añadir fuente"),
-      addForm,
-      h("p", { class: "muted" }, "Se valida el esquema, el dominio .onion y el checksum v3 antes de añadirla.")),
-    h("h2", {}, `Fuentes válidas (${data.valid.length})`),
-    table(["", "URL"], validRows, "No hay fuentes: añade una arriba."),
-    h("div", { class: "row", style: "margin-top:12px" },
-      h("button", { type: "button", disabled: !data.valid.length, onclick: () => startCrawl([]) }, "Crawl de todas las fuentes"),
-      crawlSelectedBtn,
-      h("button", { type: "button", class: "secondary", onclick: () => torCheck(false) }, "Comprobar Tor")),
-    h("div", { style: "margin-top:16px" }, crawlPanel()),
-    data.rejected.length
-      ? [h("h2", {}, `Líneas rechazadas (${data.rejected.length})`),
-        table(["Línea", "Contenido"], data.rejected.map((r) => h("tr", {}, h("td", { class: "num" }, String(r.line)), h("td", {}, code(r.value)))))]
-      : null,
-    h("h2", {}, `Onion descubiertas (${data.discovered.length})`),
-    h("p", { class: "muted" }, "Enlaces .onion vistos en las páginas que no están en tus fuentes. Nunca se visitan automáticamente: decide tú si añadirlos."),
-    table(
-      ["URL", { label: "Páginas", num: true }, ""],
-      data.discovered.map((d) => h("tr", {},
-        h("td", {}, code(d.value)),
-        h("td", { class: "num" }, String(d.pages)),
-        h("td", {}, h("button", { type: "button", class: "small secondary", onclick: () => addSource(d.value) }, "Añadir")))),
-      "Ninguna por ahora."),
   ];
 }
 
@@ -149,7 +82,7 @@ export async function renderPages(route) {
     h("h1", {}, "Páginas"),
     h("p", { class: "lead" }, `${data.total} página(s) almacenadas. El texto ya está redactado: no contiene credenciales.`),
     table(["ID", "Título", "URL", "HTTP", { label: "Fecha", cls: "hide-sm" }, { label: "Versiones", num: true, cls: "hide-sm" }, { label: "IOCs", num: true }],
-      rows, "No hay páginas: lanza un crawl desde Fuentes."),
+      rows, "No hay páginas: importa un documento o lanza una consulta desde Fuentes."),
     data.total > PAGE_SIZE
       ? h("div", { class: "pager" },
         h("span", { class: "muted" }, `${offset + 1}–${last} de ${data.total}`),
@@ -266,12 +199,32 @@ export async function renderSearch(route) {
 
 export async function renderIocs(route) {
   const type = route.params.get("type") || "";
-  const data = await api("/api/iocs" + qs({ type, limit: 500 }));
+  const current = Object.fromEntries(["match", "min_pages", "since", "until", "tag", "source"].map((k) => [k, route.params.get(k) || ""]));
+  const data = await api("/api/iocs" + qs({ type, limit: 500, ...current }));
   const showCvss = type === "cve" || data.items.some((i) => i.cvss);
 
-  const select = h("select", { "aria-label": "Tipo de IOC", onchange: (ev) => go("/iocs" + qs({ type: ev.target.value })) },
+  const select = h("select", {},
     h("option", { value: "" }, "Todos los tipos"),
     IOC_TYPES.map((t) => h("option", { value: t, selected: t === type }, IOC_LABELS[t])));
+
+  const inputs = {
+    match: h("input", { type: "search", value: current.match, placeholder: "parte del valor", spellcheck: "false" }),
+    min_pages: h("input", { type: "number", min: 1, value: current.min_pages, placeholder: "1" }),
+    since: h("input", { type: "date", value: current.since }),
+    until: h("input", { type: "date", value: current.until }),
+    tag: h("input", { type: "text", value: current.tag, placeholder: "etiqueta" }),
+  };
+  const fieldLabels = { match: "Contiene", min_pages: "Mín. páginas", since: "Visto desde", until: "Aparecido hasta", tag: "Etiqueta" };
+  const filterForm = h("form", { class: "fields" },
+    field("Tipo", select),
+    Object.entries(inputs).map(([k, el]) => field(fieldLabels[k], el)),
+    h("div", { class: "field-actions" }, h("button", { type: "submit" }, "Filtrar"),
+      h("button", { type: "button", class: "secondary", onclick: () => go("/iocs") }, "Limpiar")));
+  filterForm.addEventListener("submit", (ev) => {
+    ev.preventDefault();
+    const values = Object.fromEntries(Object.entries(inputs).map(([k, el]) => [k, el.value]));
+    go("/iocs" + qs({ type: select.value, ...values, source: current.source }));
+  });
 
   const relatedInput = h("input", { type: "search", required: true, placeholder: "example.com, CVE-2024-1234, 8.8.8.8…", "aria-label": "Valor de IOC", spellcheck: "false" });
   const relatedForm = h("form", { class: "inline" }, relatedInput, h("button", { type: "submit" }, "Buscar relaciones"));
@@ -286,9 +239,9 @@ export async function renderIocs(route) {
     h("p", { class: "lead" }, "Indicadores extraídos y normalizados. Pulsa un valor para ver en qué páginas aparece."),
     h("div", { class: "cards", style: "margin-bottom:16px" }, data.types.map((t) =>
       card(t.distinct, IOC_LABELS[t.type] || t.type, "/iocs?type=" + t.type))),
-    h("div", { class: "grid-2" },
-      h("div", { class: "panel" }, h("h2", { class: "flush" }, "Filtrar"), select),
-      h("div", { class: "panel" }, h("h2", { class: "flush" }, "Correlación"), relatedForm)),
+    h("div", { class: "panel" }, h("h2", { class: "flush" }, "Búsqueda avanzada"), filterForm,
+      current.source ? h("p", { class: "muted flush-bottom" }, `Limitado a la fuente ${current.source}.`) : null),
+    h("div", { class: "panel" }, h("h2", { class: "flush" }, "Correlación"), relatedForm),
     h("h2", {}, `${data.items.length} valor(es)${type ? " · " + (IOC_LABELS[type] || type) : ""}`),
     showCvss && !data.items.some((i) => i.cvss)
       ? h("p", { class: "muted" }, "Sin datos CVSS: importa un JSON de NVD con ", code("tor-osint nvd-import fichero.json"), ".")
@@ -301,7 +254,7 @@ export async function renderIocs(route) {
         h("td", { class: "num" }, String(i.pages)),
         h("td", { class: "hide-sm" }, fmtDate(i.first_seen)),
         h("td", { class: "hide-sm" }, fmtDate(i.last_seen)))),
-      "Sin IOCs de este tipo."),
+      "Ningún IOC cumple estos filtros."),
   ];
 }
 
@@ -331,6 +284,13 @@ export async function renderRelated(route) {
         h("td", {}, statusCell(r.status)),
         h("td", { class: "hide-sm" }, `${fmtDate(r.first_seen)} → ${fmtDate(r.last_seen)}`))),
       "Sin coincidencias en la base de datos local."),
+    h("h2", {}, `Historial de coincidencias (${data.history.length})`),
+    table(["Fecha", "Página", "Versión", "Estado"],
+      data.history.map((r) => h("tr", {}, h("td", {}, fmtDate(r.seen_at)),
+        h("td", {}, link("/page/" + r.page_id, `[${r.page_id}] ${r.title || "(sin título)"}`)),
+        h("td", { class: "num" }, String(r.snapshot_id)),
+        h("td", {}, r.current ? "sigue presente" : "ya no aparece"))),
+      "Nunca se ha visto en los datos locales."),
     h("h2", {}, "Notas y etiquetas"),
     annotationsPanel("ioc", data.normalized, data.notes, data.tags),
   ];
@@ -382,24 +342,30 @@ export async function renderExport() {
     }
     btn.disabled = false;
   };
+  const anchorInput = h("input", { type: "text", maxlength: 64, spellcheck: "false", placeholder: "opcional: 64 caracteres hexadecimales" });
   const verify = async () => {
     try {
-      const r = await api("/api/verify", { method: "POST" });
+      const r = await api("/api/verify", { method: "POST", body: { anchor: anchorInput.value } });
       verifyBox.replaceChildren(
-        h("p", { class: r.passed ? "ok-box" : "error" }, r.passed ? "Verificación correcta: ningún fichero alterado." : "Verificación FALLIDA."),
+        h("p", { class: r.passed ? "ok-box" : "error" }, r.passed ? "Verificación correcta: ficheros y cadena intactos." : "Verificación FALLIDA."),
+        r.chain_broken_at.length ? h("p", { class: "error" }, `Cadena rota desde la entrada ${r.chain_broken_at[0]}: alguien editó, borró o reordenó el manifiesto.`) : "",
+        r.anchor_ok === false ? h("p", { class: "error" }, "El ancla no pertenece a este manifiesto.") : "",
+        r.anchor_ok === null ? h("p", { class: "notice" }, "Sin ancla externa solo se comprueba la integridad local: un manifiesto rehecho por completo no se detecta.") : "",
+        h("p", {}, "Ancla actual (guárdala fuera de este equipo): ", code(r.head)),
         table(["Fichero", "Estado"], [
           ...r.ok.map((f) => h("tr", {}, h("td", {}, code(f)), h("td", { class: "status-2" }, "ok"))),
           ...r.modified.map((f) => h("tr", {}, h("td", {}, code(f)), h("td", { class: "status-5" }, "MODIFICADO"))),
           ...r.missing.map((f) => h("tr", {}, h("td", {}, code(f)), h("td", { class: "status-4" }, "FALTA"))),
+          ...r.unregistered.map((f) => h("tr", {}, h("td", {}, code(f)), h("td", { class: "muted" }, "sin registrar"))),
         ], "El manifiesto está vacío."));
     } catch (err) {
       toast(err.message, true);
     }
   };
-  const dl = (href, label) => h("a", { class: "button secondary", href, download: "" }, label);
+  const dl = (body, label) => h("button", { type: "button", class: "secondary", onclick: () => download(body) }, label);
   return [
     h("h1", {}, "Exportar e informe"),
-    h("p", { class: "lead" }, "Los ficheros se generan en results/ y se registran con su SHA-256 en results/manifest.json (cadena de custodia)."),
+    h("p", { class: "lead" }, "Los ficheros se generan en results/ y se registran con su SHA-256 en un manifiesto encadenado (results/manifest.json)."),
     h("div", { class: "grid-2" },
       h("div", { class: "panel" },
         h("h2", { class: "flush" }, "Informe HTML"),
@@ -410,18 +376,46 @@ export async function renderExport() {
         h("h2", { class: "flush" }, "Exportar datos"),
         h("p", {}, "JSON y CSV (anti CSV injection), o formatos de intercambio de inteligencia de amenazas."),
         h("div", { class: "row" },
-          dl("/api/export?format=json", "JSON"),
-          dl("/api/export?format=csv&table=pages", "CSV páginas"),
-          dl("/api/export?format=csv&table=iocs", "CSV IOCs"),
-          dl("/api/export?format=stix", "STIX 2.1"),
-          dl("/api/export?format=misp", "MISP")))),
+          dl({ format: "json" }, "JSON"),
+          dl({ format: "csv", table: "pages" }, "CSV páginas"),
+          dl({ format: "csv", table: "iocs" }, "CSV IOCs"),
+          dl({ format: "stix" }, "STIX 2.1"),
+          dl({ format: "misp" }, "MISP")))),
     h("div", { class: "panel" },
       h("h2", { class: "flush" }, "Verificar evidencias"),
-      h("p", {}, "Recalcula el SHA-256 de cada fichero del manifiesto para detectar modificaciones o borrados."),
+      h("p", {}, "Recalcula el SHA-256 de cada fichero y la cadena del manifiesto. Con un ancla guardada fuera se detecta también un manifiesto rehecho."),
+      field("Ancla externa", anchorInput),
       h("div", { class: "row" },
         h("button", { type: "button", class: "secondary", onclick: verify }, "Verificar integridad"),
         link("/audit", "Ver registro de auditoría")),
       verifyBox),
+  ];
+}
+
+/* ------------------------------------------------------------ configuración */
+
+export async function renderSettings() {
+  const s = await api("/api/settings");
+  setNetwork(s.providers);
+  return [
+    h("h1", {}, "Configuración"),
+    h("p", { class: "lead" }, "Valores de esta ejecución. Se cambian al arrancar, no desde la web: así una sesión abierta no puede habilitar la red."),
+    h("div", { class: "panel" }, h("dl", { class: "meta" },
+      h("dt", {}, "Versión"), h("dd", {}, s.version),
+      h("dt", {}, "Base de datos"), h("dd", {}, code(s.database)),
+      h("dt", {}, "Resultados"), h("dd", {}, code(s.results_dir)),
+      h("dt", {}, "Tiempo máximo"), h("dd", {}, `${s.timeout} s por consulta`),
+      h("dt", {}, "Pausa"), h("dd", {}, `${s.delay} s entre consultas`),
+      h("dt", {}, "Tamaño máximo"), h("dd", {}, `${(s.max_bytes / 1048576).toFixed(1)} MiB por respuesta`),
+      h("dt", {}, "Límite"), h("dd", {}, `${s.max_queries} consultas por ejecución`),
+      h("dt", {}, "Tor"), h("dd", {}, `Proxy ${s.tor.socks} · ${s.tor.timeout} s por petición · pausa de ${s.tor.delay} s · ${s.tor.max_urls} fuentes por ejecución`))),
+    h("div", { class: "row spread" }, h("h2", {}, "Orígenes externos"), link("/audit?network=1", "Ver actividad externa")),
+    table(["Origen", "Servidores", "Admite", "Quién recibe qué", "Estado"],
+      s.providers.map((p) => h("tr", {}, h("td", {}, p.label, h("br"), code(p.id)),
+        h("td", {}, p.hosts.map((x) => h("div", {}, code(x)))), h("td", {}, p.accepts), h("td", {}, p.receives),
+        h("td", {}, h("span", { class: p.enabled ? "pill warn" : "pill" }, p.enabled ? "habilitado" : "desactivado"))))),
+    h("p", {}, "Para habilitar consultas, arranca con ", code("tor-osint --providers crtsh,rdap web"), " o define ", code("TOR_OSINT_PROVIDERS"), "."),
+    h("p", { class: "notice" }, "Al consultar, el proveedor conoce tu IP y el indicador. No se le envía nada más de la investigación. El origen Tor es distinto: contacta con el propio servicio onion."),
   ];
 }
 

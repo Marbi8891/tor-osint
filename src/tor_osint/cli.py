@@ -4,54 +4,49 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import sqlite3
 import sys
 import webbrowser
 from collections.abc import Sequence
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 
-from . import __version__, cli_case
-from .config import Config, ConfigError, load_config
-from .crawler import crawl
-from .custody import record_artifact
-from .database import (
-    connect,
-    discovered_onions,
-    has_fts,
-    ioc_type_counts,
-    ioc_values,
-    pages_for_ioc,
-)
+from . import __version__, cli_case, cli_sources, network_guard
+from .config import Config, ConfigError, TorConfig, load_config, parse_providers
+from .custody import save_artifact
+from .database import connect, has_fts, ioc_history, ioc_type_counts, ioc_values, pages_for_ioc
 from .dedup import DEFAULT_NEAR_DISTANCE, find_duplicates, find_near_duplicates
 from .enrich import cve_details
-from .export import export_csv, export_json
-from .interop import export_misp, export_stix
+from .interop import export_artifacts
 from .ioc import CLI_IOC_TYPES, candidate_normalizations
+from .provider_client import ProviderError
 from .report import write_report
 from .search import HL_END, HL_START, regex_search, search_fts, search_text
-from .sources import add_source, is_valid_onion_url, load_sources, normalize_onion_url
-from .tor import TorClient
 
 log = logging.getLogger("tor_osint")
 
 EPILOG = """\
 ejemplos:
+  tor-osint sources add reference "Foro X" --category foro --reliability C
+  tor-osint import captura.html --source 1 --url https://foro.example/hilo/42
+  tor-osint providers
+  tor-osint --providers crtsh query crtsh example.com
+  tor-osint sources add tor http://<id-v3>.onion/
   tor-osint tor-check
   tor-osint crawl
-  tor-osint crawl --url http://<id-v3>.onion/
   tor-osint search "empresa"
-  tor-osint regex "CVE-202[0-9]-[0-9]+"
-  tor-osint iocs --type domain
-  tor-osint related CVE-2024-1234
-  tor-osint duplicates
-  tor-osint export --format csv
+  tor-osint iocs --type domain --match acme --min-pages 2
+  tor-osint related CVE-2024-1234 --history
   tor-osint export --format stix
-  tor-osint verify
-  tor-osint report --output results/report.html
+  tor-osint anchor
+  tor-osint verify --anchor <sha256>
   tor-osint web --open
 
-variables de entorno: TOR_SOCKS, TOR_TIMEOUT, TOR_DELAY, TOR_MAX_BYTES, TOR_MAX_URLS
+Solo crawl, tor-check y los orígenes de --providers o TOR_OSINT_PROVIDERS usan la red.
+Variables: TOR_OSINT_PROVIDERS, TOR_OSINT_TIMEOUT, TOR_OSINT_DELAY, TOR_OSINT_MAX_BYTES,
+TOR_OSINT_MAX_QUERIES; Tor: TOR_SOCKS, TOR_TIMEOUT, TOR_DELAY, TOR_MAX_BYTES, TOR_MAX_URLS
 (las opciones de la CLI tienen prioridad sobre el entorno).
 """
 
@@ -61,8 +56,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tor-osint",
         description=(
-            "Plataforma local de investigación OSINT sobre fuentes .onion definidas "
-            "explícitamente por el investigador, consultadas a través de Tor (SOCKS5h)."
+            "Plataforma local de investigación OSINT pasiva: importa documentos, consulta solo "
+            "proveedores registrados que habilites y, si lo pides, visita por Tor las fuentes "
+            "onion que hayas registrado."
         ),
         epilog=EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -80,58 +76,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--db", type=Path, help="ruta de la BD SQLite (por defecto: data/results.db)"
     )
     parser.add_argument(
-        "--sources", type=Path, help="fichero de fuentes (por defecto: data/sources.txt)"
+        "--providers",
+        type=parse_providers,
+        metavar="LISTA",
+        help="proveedores externos habilitados, separados por comas (por defecto: ninguno)",
     )
     parser.add_argument(
         "--results-dir", type=Path, help="directorio de resultados (por defecto: results)"
     )
 
-    net = argparse.ArgumentParser(add_help=False)
-    group = net.add_argument_group("red / Tor")
-    group.add_argument("--socks", help="proxy SOCKS de Tor host:puerto (TOR_SOCKS)")
-    group.add_argument("--timeout", type=int, help="timeout por petición en segundos (TOR_TIMEOUT)")
-    group.add_argument(
-        "--delay", type=float, help="segundos mínimos entre peticiones (TOR_DELAY, mín. 0.5)"
-    )
-    group.add_argument(
-        "--max-bytes", type=int, help="tamaño máximo de respuesta en bytes (TOR_MAX_BYTES)"
-    )
-
     sub = parser.add_subparsers(dest="command", required=True, metavar="COMANDO")
-
-    p = sub.add_parser(
-        "tor-check",
-        parents=[net],
-        help="comprueba que el tráfico sale por Tor (check.torproject.org)",
-    )
-    p.add_argument(
-        "--show-ip", action="store_true", help="muestra la IP de salida de Tor (oculta por defecto)"
-    )
-
-    p = sub.add_parser(
-        "crawl", parents=[net], help="consulta las fuentes (una vez cada una, sin recursión)"
-    )
-    p.add_argument(
-        "--url",
-        action="append",
-        default=[],
-        metavar="URL",
-        help="consulta solo esta URL .onion (repetible); ignora sources.txt",
-    )
-    p.add_argument("--max-urls", type=int, help="máximo de URLs por ejecución (TOR_MAX_URLS)")
-    p.add_argument(
-        "--save-raw",
-        action="store_true",
-        help="guarda también el HTML original comprimido en data/raw (SIN redactar)",
-    )
-
-    p = sub.add_parser("sources", help="valida las fuentes y lista enlaces .onion descubiertos")
-    p.add_argument("--add", metavar="URL", help="añade una URL .onion válida a las fuentes")
-    p.add_argument(
-        "--discovered",
-        action="store_true",
-        help="lista .onion vistas en páginas que NO están en las fuentes",
-    )
+    cli_sources.register(sub)
 
     p = sub.add_parser("search", help="búsqueda de texto completo (FTS5) en títulos y textos")
     p.add_argument("term")
@@ -152,9 +107,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="filtra por tipo (hash = md5+sha1+sha256, crypto = btc+eth)",
     )
     p.add_argument("--limit", type=int, default=50, help="máximo de valores a listar")
+    p.add_argument("--match", help="solo valores que contienen este texto")
+    p.add_argument("--min-pages", type=int, default=1, help="presentes en al menos N páginas")
+    p.add_argument("--since", metavar="FECHA", help="vistos por última vez desde AAAA-MM-DD")
+    p.add_argument("--until", metavar="FECHA", help="vistos por primera vez hasta AAAA-MM-DD")
+    p.add_argument("--source", type=int, metavar="ID", help="solo de esta fuente")
+    p.add_argument("--tag", help="solo IOCs con esta etiqueta")
 
     p = sub.add_parser("related", help="páginas en las que aparece un IOC concreto")
     p.add_argument("value", help="email, dominio, IP, hash, CVE o URL")
+    p.add_argument(
+        "--history", action="store_true", help="todas las versiones en las que se vio el IOC"
+    )
 
     p = sub.add_parser("duplicates", help="grupos de URLs con el mismo contenido (SHA-256)")
     p.add_argument(
@@ -173,7 +137,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--output", type=Path, help="fichero de salida (por defecto: results/results.<formato>)"
     )
 
-    p = sub.add_parser("web", parents=[net], help="abre la interfaz web local (solo 127.0.0.1)")
+    p = sub.add_parser("web", help="abre la interfaz web local (solo 127.0.0.1)")
     p.add_argument("--host", default="127.0.0.1", help="loopback: 127.0.0.1, localhost o ::1")
     p.add_argument("--port", type=int, default=8765, help="puerto (por defecto: 8765)")
     p.add_argument("--open", action="store_true", help="abre el navegador automáticamente")
@@ -187,7 +151,6 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         help="puerto publicado en el anfitrión si difiere de --port (Docker)",
     )
-    p.add_argument("--max-urls", type=int, help="máximo de URLs por crawl (TOR_MAX_URLS)")
 
     p = sub.add_parser("report", help="genera un informe HTML local")
     p.add_argument("--output", type=Path, help="por defecto: results/report.html")
@@ -202,101 +165,27 @@ def setup_logging(verbosity: int) -> None:
     logging.basicConfig(level=level, format="[%(levelname)s] %(message)s", stream=sys.stderr)
 
 
+def tor_overrides(args: argparse.Namespace) -> TorConfig:
+    """Opciones de red de ``crawl`` y ``tor-check`` sobre las variables ``TOR_*``."""
+    options = {
+        name: getattr(args, name, None)
+        for name in ("socks", "timeout", "delay", "max_bytes", "max_urls")
+    }
+    return replace(load_config().tor, **{k: v for k, v in options.items() if v is not None})
+
+
 def make_config(args: argparse.Namespace) -> Config:
     """Combina entorno y opciones de la CLI (la CLI tiene prioridad)."""
     return load_config().with_overrides(
-        socks=getattr(args, "socks", None),
-        timeout=getattr(args, "timeout", None),
-        delay=getattr(args, "delay", None),
-        max_bytes=getattr(args, "max_bytes", None),
-        max_urls=getattr(args, "max_urls", None),
+        providers=args.providers,
         data_dir=args.data_dir,
         results_dir=args.results_dir,
         db_path=args.db,
-        sources_path=args.sources,
+        tor=tor_overrides(args),
     )
 
 
 # --- comandos ---------------------------------------------------------------
-
-
-def cmd_tor_check(args: argparse.Namespace, config: Config) -> int:
-    status = TorClient(config).check_tor()
-    if status.error:
-        print(
-            f"[!] No se pudo contactar con check.torproject.org vía {config.socks}: {status.error}"
-        )
-        print("[i] Comprueba el servicio: sudo systemctl status tor")
-        return 1
-    print(f"[+] IsTor: {status.is_tor}")
-    if args.show_ip:
-        print(f"[+] IP de salida: {status.ip}")
-    return 0 if status.is_tor else 1
-
-
-def cmd_crawl(args: argparse.Namespace, config: Config) -> int:
-    if args.url:
-        invalid = [u for u in args.url if not is_valid_onion_url(u)]
-        if invalid:
-            for url in invalid:
-                print(f"[!] URL .onion no válida: {url}")
-            return 2
-        sources = list(dict.fromkeys(normalize_onion_url(u) for u in args.url))
-    else:
-        sources = load_sources(config.sources).valid
-    if not sources:
-        print(f"[!] No hay fuentes válidas en {config.sources}")
-        return 1
-
-    raw_dir = config.raw_dir if args.save_raw else None
-    if raw_dir:
-        print(f"[!] Se guardará el HTML original SIN redactar en {raw_dir} (permisos 0600)")
-    with _db(config) as conn:
-        summary = crawl(sources, TorClient(config), conn, config.max_urls, raw_dir=raw_dir)
-
-    new = set(summary.new)
-    changed = dict(summary.changed)
-    for url in summary.stored:
-        if url in new:
-            print(f"[+] {url}  (nueva)")
-        elif url in changed:
-            print(f"[~] {url}  (cambios: {', '.join(changed[url])})")
-        else:
-            print(f"[=] {url}  (sin cambios)")
-    for url, reason in summary.failed:
-        print(f"[!] {url}: {reason}")
-    if summary.skipped:
-        print(f"[i] {len(summary.skipped)} fuentes omitidas por --max-urls")
-    print(
-        f"\nGuardadas: {len(summary.stored)} · Nuevas: {len(summary.new)} · "
-        f"Con cambios: {len(summary.changed)} · Fallidas: {len(summary.failed)}"
-    )
-    if summary.alerts:
-        print(f"[!] {summary.alerts} alerta(s) nuevas de la watchlist: tor-osint alerts")
-    print(f"BD: {config.database}")
-    return 0 if summary.stored or not summary.failed else 1
-
-
-def cmd_sources(args: argparse.Namespace, config: Config) -> int:
-    if args.add:
-        print(f"[+] Fuente añadida: {add_source(config.sources, args.add)}")
-        return 0
-    result = load_sources(config.sources)
-    if not args.discovered:
-        for url in result.valid:
-            print(f"[ok] {url}")
-        for lineno, line in result.rejected:
-            print(f"[x] línea {lineno}: {line}")
-        print(f"\nVálidas: {len(result.valid)} · Rechazadas: {len(result.rejected)}")
-        return 0
-
-    with _db(config) as conn:
-        discovered = discovered_onions(conn, result.valid)
-    for row in discovered:
-        print(f"{row['value']}  (en {row['pages']} página/s)")
-    print(f"\n{len(discovered)} .onion descubiertas no incluidas en {config.sources}.")
-    print("No se consultan automáticamente: añádelas a mano si procede.")
-    return 0
 
 
 def cmd_search(args: argparse.Namespace, config: Config) -> int:
@@ -328,8 +217,17 @@ def cmd_regex(args: argparse.Namespace, config: Config) -> int:
 
 
 def cmd_iocs(args: argparse.Namespace, config: Config) -> int:
+    filters = {
+        "match": args.match,
+        "min_pages": args.min_pages,
+        "since": args.since,
+        "until": args.until,
+        "source_id": args.source,
+        "tag": args.tag,
+    }
+    filtered = any(v is not None for k, v in filters.items() if k != "min_pages")
     with _db(config) as conn:
-        if args.type is None:
+        if args.type is None and not filtered and args.min_pages == 1:
             counts = ioc_type_counts(conn)
             print(f"{'TIPO':<10} {'DISTINTOS':>10} {'APARICIONES':>12}")
             for ioc_type, distinct, total in counts:
@@ -337,8 +235,8 @@ def cmd_iocs(args: argparse.Namespace, config: Config) -> int:
             if not counts:
                 print("Sin IOCs almacenados.")
             return 0
-        rows = ioc_values(conn, args.type, limit=args.limit)
-        cvss = cve_details(conn, [r["value"] for r in rows]) if args.type == "cve" else {}
+        rows = ioc_values(conn, args.type, args.limit, **filters)
+        cvss = cve_details(conn, [r["value"] for r in rows if r["type"] == "cve"])
     for row in rows:
         info = cvss.get(row["value"])
         extra = f"  CVSS {info['cvss_score']} {info['severity'] or ''}" if info else ""
@@ -352,6 +250,16 @@ def cmd_iocs(args: argparse.Namespace, config: Config) -> int:
 
 def cmd_related(args: argparse.Namespace, config: Config) -> int:
     with _db(config) as conn:
+        if args.history:
+            seen = ioc_history(conn, candidate_normalizations(args.value))
+            for row in reversed(seen):
+                state = "presente" if row["current"] else "ya no aparece"
+                print(
+                    f"{row['seen_at']}  página {row['page_id']} · versión {row['snapshot_id']} · "
+                    f"{row['type']} · {state}  {row['url']}"
+                )
+            print(f"\nCoincidencias registradas: {len(seen)}")
+            return 0
         rows = pages_for_ioc(conn, candidate_normalizations(args.value))
     if not rows:
         print("Sin coincidencias en la base de datos local.")
@@ -395,30 +303,16 @@ EXPORT_NAMES = {
 def cmd_export(args: argparse.Namespace, config: Config) -> int:
     output = args.output or config.results_dir / EXPORT_NAMES[args.format]
     with _db(config) as conn:
-        if args.format == "json":
-            paths = [export_json(conn, output)]
-        elif args.format == "csv":
-            paths = list(export_csv(conn, output))
-        elif args.format == "stix":
-            path, skipped = export_stix(conn, output)
-            paths = [path]
-            if skipped:
-                print(f"[i] {skipped} IOC(s) sin representación en STIX 2.1 (BTC/ETH/PGP) omitidos")
-        else:
-            paths = [export_misp(conn, output)]
-        for path in paths:
-            entry = record_artifact(conn, path, f"export.{args.format}")
+        for path, entry in export_artifacts(conn, args.format, output):
             print(f"[+] {path}  sha256={entry['sha256']}")
     return 0
 
 
 def cmd_report(args: argparse.Namespace, config: Config) -> int:
     output = args.output or config.results_dir / "report.html"
-    source_count = len(load_sources(config.sources).valid)
     with _db(config) as conn:
-        path = write_report(conn, output, source_count)
-        entry = record_artifact(conn, path, "report")
-    print(f"[+] Informe generado: {path}  sha256={entry['sha256']}")
+        entry = save_artifact(conn, "report", output.parent, lambda: [write_report(conn, output)])
+    print(f"[+] Informe generado: {output}  sha256={entry[0]['sha256']}")
     return 0
 
 
@@ -434,9 +328,9 @@ def cmd_web(args: argparse.Namespace, config: Config) -> int:
         config, args.host, args.port, container=args.container, public_port=args.public_port
     )
     host = "127.0.0.1" if args.container else f"[{args.host}]" if ":" in args.host else args.host
-    url = f"http://{host}:{args.public_port or server.server_address[1]}/"
+    url = f"http://{host}:{args.public_port or server.server_address[1]}/{server.app.login_path()}"
     print(f"[+] Interfaz web en {url}  (Ctrl+C para salir)", flush=True)
-    print("[i] Solo accesible desde esta máquina.", flush=True)
+    print("[i] El enlace incluye la clave de esta sesión: no lo compartas.", flush=True)
     if args.open:
         webbrowser.open(url)
     try:
@@ -447,9 +341,7 @@ def cmd_web(args: argparse.Namespace, config: Config) -> int:
 
 
 COMMANDS = {
-    "tor-check": cmd_tor_check,
-    "crawl": cmd_crawl,
-    "sources": cmd_sources,
+    **cli_sources.COMMANDS,
     "search": cmd_search,
     "regex": cmd_regex,
     "iocs": cmd_iocs,
@@ -472,6 +364,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (ConfigError, ValueError) as exc:
         print(f"[!] {exc}", file=sys.stderr)
         return 2
+    except (ProviderError, OSError) as exc:
+        print(f"[!] {exc}", file=sys.stderr)
+        return 1
     except sqlite3.Error as exc:
         print(f"[!] Error de base de datos: {exc}", file=sys.stderr)
         return 1
@@ -480,5 +375,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 130
 
 
-if __name__ == "__main__":
+def run() -> None:
+    """Punto de entrada instalado: activa los controles de proceso antes de hacer nada."""
+    os.umask(0o077)  # base de datos, informes y exportaciones: solo para el usuario
+    network_guard.install()
     sys.exit(main())
+
+
+if __name__ == "__main__":
+    run()

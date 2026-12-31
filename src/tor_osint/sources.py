@@ -1,17 +1,13 @@
-"""Validación de URLs .onion y carga de fuentes definidas por el investigador."""
+"""Validación de direcciones .onion como **dato** (IOC o referencia). Nunca se visitan."""
 
 from __future__ import annotations
 
 import base64
 import binascii
 import hashlib
-import logging
 import re
 from dataclasses import dataclass
-from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
-
-log = logging.getLogger(__name__)
 
 _BASE32_RE = re.compile(r"[a-z2-7]+")
 _DNS_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -87,7 +83,7 @@ class SourceLoadResult:
 
 
 def parse_sources(lines: list[str]) -> SourceLoadResult:
-    """Valida, normaliza y deduplica una lista de líneas de fuentes."""
+    """Lee un ``sources.txt`` anterior a la 1.0 para conservar sus URLs como referencias."""
     valid: list[str] = []
     rejected: list[tuple[int, str]] = []
     for lineno, raw in enumerate(lines, start=1):
@@ -98,41 +94,5 @@ def parse_sources(lines: list[str]) -> SourceLoadResult:
             rejected.append((lineno, line))
             continue
         url = normalize_onion_url(line)
-        label = onion_host_label(urlsplit(url).hostname or "")
-        if label and onion_version(label) == 2:
-            log.warning("Línea %d: onion v2 obsoleta, probablemente inaccesible: %s", lineno, url)
         valid.append(url)
     return SourceLoadResult(list(dict.fromkeys(valid)), rejected)
-
-
-def load_sources(path: Path) -> SourceLoadResult:
-    """Carga ``path`` (una URL .onion por línea, ``#`` para comentarios)."""
-    if not path.exists():
-        log.warning("No existe el fichero de fuentes: %s", path)
-        return SourceLoadResult([], [])
-    result = parse_sources(path.read_text(encoding="utf-8").splitlines())
-    for lineno, line in result.rejected:
-        log.warning("Línea %d ignorada (no es una URL .onion válida): %s", lineno, line[:200])
-    return result
-
-
-def add_source(path: Path, url: str) -> str:
-    """Añade ``url`` a ``path`` tras validarla. Devuelve la URL normalizada.
-
-    Es la única forma de ampliar el alcance desde la CLI o la interfaz web, y
-    siempre es una acción explícita del investigador. Lanza ``ValueError`` si la
-    URL no es válida o ya está incluida.
-    """
-    url = url.strip()
-    if not is_valid_onion_url(url):
-        raise ValueError("no es una URL .onion válida")
-    normalized = normalize_onion_url(url)
-    if normalized in load_sources(path).valid:
-        raise ValueError("la fuente ya está incluida")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    existing = path.read_text(encoding="utf-8") if path.exists() else ""
-    prefix = "" if not existing or existing.endswith("\n") else "\n"
-    with path.open("a", encoding="utf-8") as fh:
-        fh.write(f"{prefix}{normalized}\n")
-    log.info("Fuente añadida: %s", normalized)
-    return normalized

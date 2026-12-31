@@ -23,7 +23,10 @@ from .database import (
 )
 from .dedup import find_duplicates, find_near_duplicates
 from .enrich import cve_details
+from .fsutil import write_atomic
 from .notes import list_notes, tag_counts
+from .passive_policy import PROVIDERS
+from .registry import RELIABILITY, list_sources
 from .watch import list_alerts
 
 MAX_ROWS_PER_SECTION = 500
@@ -78,13 +81,15 @@ def _ioc_section(conn: sqlite3.Connection, ioc_type: str, title: str) -> str:
         values = values[:MAX_ROWS_PER_SECTION]
         note = f'<p class="muted">Mostrando los primeros {MAX_ROWS_PER_SECTION} valores.</p>'
     cvss = cve_details(conn, [r["value"] for r in values]) if ioc_type == "cve" else {}
+    # Una sola consulta por sección, no una por indicador.
+    pages_by_ioc: dict[tuple[str, str], list[sqlite3.Row]] = {}
+    for page in pages_for_ioc(conn, [r["value"] for r in values]):
+        pages_by_ioc.setdefault((page["type"], page["value"]), []).append(page)
     rows = []
     for row in values:
-        pages = pages_for_ioc(conn, [row["value"]])
         page_list = "<br>".join(
             f'<code>{_e(p["url"])}</code> <span class="muted">#{p["page_id"]}</span>'
-            for p in pages
-            if p["type"] == row["type"]
+            for p in pages_by_ioc.get((row["type"], row["value"]), [])
         )
         cells = [
             f"<code>{_e(row['value'])}</code>",
@@ -158,7 +163,7 @@ def _research_sections(conn: sqlite3.Connection) -> str:
     )
     tags = _table(["Etiqueta", "Objetivos"], [[_e(t), _e(c)] for t, c in tag_counts(conn)])
     return f"""
-<h2>Cambios en el último crawl</h2>
+<h2>Cambios en la última versión de cada página</h2>
 {changes}
 <h2>Alertas pendientes de la watchlist</h2>
 {alerts}
@@ -171,19 +176,18 @@ def _research_sections(conn: sqlite3.Connection) -> str:
 """
 
 
-def build_report(
-    conn: sqlite3.Connection, source_count: int, generated_at: str | None = None
-) -> str:
+def build_report(conn: sqlite3.Connection, generated_at: str | None = None) -> str:
     """Genera el HTML del informe a partir de la base de datos."""
     generated_at = generated_at or utc_now()
     total_pages = count_pages(conn)
+    sources = list_sources(conn)
     duplicates = find_duplicates(conn)
     type_counts = ioc_type_counts(conn)
 
     cards = "".join(
         f'<div class="card"><b>{_e(v)}</b>{_e(k)}</div>'
         for k, v in (
-            ("Fuentes configuradas", source_count),
+            ("Fuentes registradas", len(sources)),
             ("Páginas recopiladas", total_pages),
             ("Grupos duplicados", len(duplicates)),
             ("IOCs distintos", sum(c[1] for c in type_counts)),
@@ -196,6 +200,25 @@ def build_report(
     ioc_table = _table(
         ["Tipo", "Valores distintos", "Apariciones"],
         [[_e(t), _e(d), _e(n)] for t, d, n in type_counts],
+    )
+    source_table = _table(
+        ["Fuente", "Tipo", "Origen", "Categoría", "Fiabilidad", "Estado", "Páginas"],
+        [
+            [
+                _e(s["name"]),
+                _e(
+                    PROVIDERS[s["provider"]].label
+                    if s["provider"] in PROVIDERS
+                    else s["provider"] or "referencia"
+                ),
+                f"<code>{_e(s['locator'])}</code>",
+                _e(s["category"] or "—"),
+                _e(f"{s['reliability']} ({RELIABILITY[s['reliability']]})"),
+                _e(s["status"]),
+                _e(s["pages"]),
+            ]
+            for s in sources
+        ],
     )
     dup_table = _table(
         ["SHA-256 del contenido", "URLs"],
@@ -243,6 +266,9 @@ Contenido remoto tratado como no confiable; credenciales redactadas antes del al
 <h2>Resumen</h2>
 <div class="cards">{cards}</div>
 
+<h2>Fuentes</h2>
+{source_table}
+
 <h2>Códigos HTTP</h2>
 {status_table}
 
@@ -263,8 +289,6 @@ Contenido remoto tratado como no confiable; credenciales redactadas antes del al
 """
 
 
-def write_report(conn: sqlite3.Connection, output: Path, source_count: int) -> Path:
+def write_report(conn: sqlite3.Connection, output: Path) -> Path:
     """Escribe el informe en ``output`` y devuelve la ruta."""
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(build_report(conn, source_count), encoding="utf-8")
-    return output
+    return write_atomic(output, build_report(conn))

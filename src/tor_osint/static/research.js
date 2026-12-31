@@ -22,7 +22,7 @@ export async function renderChanges() {
   const data = await api("/api/changes" + qs({ limit: 200 }));
   return [
     h("h1", {}, "Cambios"),
-    h("p", { class: "lead" }, "Páginas cuyo último crawl difiere del anterior: código HTTP, título, contenido o IOCs."),
+    h("p", { class: "lead" }, "Páginas cuya última versión difiere de la anterior: código HTTP, título, contenido o IOCs."),
     data.items.length
       ? data.items.map((c) => h("div", { class: "panel" },
         h("div", { class: "row spread" },
@@ -30,7 +30,7 @@ export async function renderChanges() {
           h("a", { class: "button secondary small", href: `#/diff?page=${c.page_id}&from=${c.old_snapshot}&to=${c.new_snapshot}` }, "Ver diff")),
         h("p", {}, c.kinds.map((k) => h("span", { class: "tag tag-space" }, k)), h("span", { class: "muted" }, fmtDate(c.fetched_at))),
         iocDelta(c.iocs_added, c.iocs_removed)))
-      : h("p", { class: "empty panel" }, "Ninguna página ha cambiado en su último crawl. Repite el crawl para detectar cambios."),
+      : h("p", { class: "empty panel" }, "Ninguna página ha cambiado. Importa otra versión o repite la consulta para comparar."),
   ];
 }
 
@@ -99,7 +99,7 @@ export async function renderWatch(route) {
 
   return [
     h("h1", {}, "Watchlist y alertas"),
-    h("p", { class: "lead" }, "Términos e IOCs que te interesan. Tras cada crawl se comparan con las páginas guardadas; la alerta solo se repite si la página cambia."),
+    h("p", { class: "lead" }, "Términos e IOCs que te interesan. Se comparan con cada página que se guarda; la alerta solo se repite si la página cambia."),
     h("div", { class: "panel" }, h("h2", { class: "flush" }, "Nueva vigilancia"), form,
       h("p", { class: "muted flush-bottom" }, "Los términos ignoran mayúsculas y tildes. Los IOCs se normalizan (cve-2024-1234 = CVE-2024-1234).")),
     h("div", { class: "row spread" },
@@ -112,7 +112,7 @@ export async function renderWatch(route) {
         h("td", {}, w.label || h("span", { class: "muted" }, "—")),
         h("td", { class: "num" }, String(w.open_alerts)),
         h("td", { class: "num" }, String(w.alerts)),
-        h("td", {}, h("button", { type: "button", class: "small secondary", onclick: async () => { if (await post("/api/watch/delete", { id: w.id }, "Vigilancia eliminada")) rerender(); } }, "Eliminar")))),
+        h("td", {}, h("button", { type: "button", class: "small secondary", onclick: async () => { if (await post("/api/watch/delete", { id: w.id }, "Vigilancia retirada: sus alertas siguen en el historial")) rerender(); } }, "Retirar")))),
       "Todavía no vigilas nada."),
     h("div", { class: "row spread" },
       h("h2", {}, showAll ? `Todas las alertas (${alerts.items.length})` : `Alertas pendientes (${alerts.open})`),
@@ -130,20 +130,46 @@ export async function renderWatch(route) {
   ];
 }
 
+/* -------------------------------------------------------------- cronología */
+
+const EVENT_LABEL = { version: "Versión", alert: "Alerta", note: "Nota", tag: "Etiqueta", action: "Acción" };
+
+export async function renderTimeline(route) {
+  const kind = route.params.get("kind") || "";
+  const data = await api("/api/timeline" + qs({ kind, limit: 300 }));
+  return [
+    h("h1", {}, "Cronología"),
+    h("p", { class: "lead" }, "Versiones con cambios, alertas, notas, etiquetas y acciones, de la más reciente a la más antigua."),
+    h("div", { class: "row filters" }, h("label", {}, "Mostrar ",
+      h("select", { onchange: (ev) => go("/timeline" + qs({ kind: ev.target.value })) },
+        h("option", { value: "" }, "Todo"),
+        Object.entries(EVENT_LABEL).map(([v, t]) => h("option", { value: v, selected: v === kind }, t))))),
+    table(["Fecha", "Tipo", "Evento"],
+      data.items.map((e) => h("tr", {}, h("td", {}, fmtDate(e.at)),
+        h("td", {}, h("span", { class: "tag" }, EVENT_LABEL[e.kind])),
+        h("td", {}, e.summary, e.page_id ? [" ", link("/page/" + e.page_id, `página ${e.page_id}`)] : null))),
+      "Todavía no hay actividad."),
+  ];
+}
+
 /* --------------------------------------------------------------- auditoría */
 
-export async function renderAudit() {
-  const data = await api("/api/audit" + qs({ limit: 300 }));
+export async function renderAudit(route) {
+  const network = route.params.get("network") === "1";
+  const data = await api("/api/audit" + qs({ limit: 300, network: network ? "1" : "" }));
   return [
     h("p", {}, link("/export", "← Exportar e informe")),
     h("h1", {}, "Registro de auditoría"),
-    h("p", { class: "lead" }, "Acciones del investigador (crawls, exportaciones, vigilancias, notas…) con fecha y usuario del sistema. Forma parte de la cadena de custodia."),
+    h("p", { class: "lead" }, "Consultas a proveedores, importaciones, exportaciones, vigilancias y notas, con fecha y usuario del sistema."),
+    h("div", { class: "segmented filters", role: "group", "aria-label": "Filtro" },
+      h("button", { type: "button", "aria-pressed": String(!network), onclick: () => go("/audit") }, "Todo"),
+      h("button", { type: "button", "aria-pressed": String(network), onclick: () => go("/audit?network=1") }, "Solo actividad externa")),
     table(["Fecha", "Usuario", "Acción", "Detalles"],
       data.items.map((e) => h("tr", {},
         h("td", {}, fmtDate(e.at)),
         h("td", {}, e.actor),
         h("td", {}, code(e.action)),
-        h("td", { class: "small" }, Object.entries(e.details).map(([k, v]) => h("span", { class: "kv" }, h("span", { class: "muted" }, k + "="), String(v)))))),
+        h("td", { class: "small" }, Object.entries(e.details).map(([k, v]) => h("span", { class: "kv" }, h("span", { class: "muted" }, k + "="), typeof v === "object" ? JSON.stringify(v) : String(v)))))),
       "Sin entradas."),
   ];
 }

@@ -9,14 +9,22 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+import sys
 from contextlib import closing
 from pathlib import Path
 from typing import Any
 
-from .changes import diff_latest, diff_snapshots, page_history, recent_changes
+from .changes import (
+    TIMELINE_KINDS,
+    diff_latest,
+    diff_snapshots,
+    page_history,
+    recent_changes,
+    timeline,
+)
 from .config import Config
-from .custody import verify_manifest
-from .database import audit, audit_entries, connect
+from .custody import anchor, verify_manifest
+from .database import audit, audit_entries, check_integrity, connect
 from .enrich import import_nvd
 from .notes import (
     TARGET_TYPES,
@@ -54,8 +62,12 @@ def register(sub: Any) -> None:
     p.add_argument("--from", dest="old", type=int, help="snapshot antiguo (por defecto: penúltimo)")
     p.add_argument("--to", dest="new", type=int, help="snapshot nuevo (por defecto: último)")
 
-    p = sub.add_parser("changes", help="páginas que cambiaron en su último crawl")
+    p = sub.add_parser("changes", help="páginas que cambiaron en su última versión")
     p.add_argument("--limit", type=int, default=50)
+
+    p = sub.add_parser("timeline", help="cronología: versiones, alertas, notas y acciones")
+    p.add_argument("--limit", type=int, default=100)
+    p.add_argument("--kind", choices=TIMELINE_KINDS, help="solo este tipo de evento")
 
     p = sub.add_parser("watch", help="watchlist: términos e IOCs a vigilar")
     wsub = p.add_subparsers(dest="watch_cmd", required=True, metavar="ACCIÓN")
@@ -64,7 +76,7 @@ def register(sub: Any) -> None:
     w.add_argument("value")
     w.add_argument("--label", help="descripción corta")
     wsub.add_parser("list", help="lista las vigilancias")
-    w = wsub.add_parser("rm", help="elimina una vigilancia y sus alertas")
+    w = wsub.add_parser("rm", help="retira una vigilancia (sus alertas quedan en el historial)")
     w.add_argument("watch_id", type=int)
     wsub.add_parser("scan", help="reevalúa toda la BD contra la watchlist")
 
@@ -113,8 +125,19 @@ def register(sub: Any) -> None:
 
     p = sub.add_parser("verify", help="verifica los hashes de exportaciones e informes")
     p.add_argument("--dir", type=Path, help="directorio con manifest.json (por defecto: results)")
+    p.add_argument("--anchor", metavar="SHA256", help="ancla guardada fuera de este equipo")
 
-    p = sub.add_parser("audit", help="registro de auditoría (cadena de custodia)")
+    p = sub.add_parser("anchor", help="muestra la cabeza del manifiesto para guardarla fuera")
+    p.add_argument("--dir", type=Path, help="directorio con manifest.json (por defecto: results)")
+
+    p = sub.add_parser("db", help="integridad y copia de seguridad de la base de datos")
+    dsub = p.add_subparsers(dest="db_cmd", required=True, metavar="ACCIÓN")
+    dsub.add_parser("check", help="comprueba el fichero SQLite y las claves foráneas")
+    d = dsub.add_parser("backup", help="copia consistente, también con la web en marcha")
+    d.add_argument("file", type=Path)
+
+    p = sub.add_parser("audit", help="registro de auditoría")
+    p.add_argument("--network", action="store_true", help="solo consultas externas y Tor")
     p.add_argument("--limit", type=int, default=50)
 
 
@@ -192,9 +215,19 @@ def cmd_changes(args: argparse.Namespace, config: Config) -> int:
         print(f"    {change['fetched_at']} · cambios: {', '.join(change['kinds'])}")
         for ioc_type, values in change["iocs_added"].items():
             print(f"    + {ioc_type}: {', '.join(values[:5])}")
-    print(f"\nPáginas con cambios en su último crawl: {len(changes)}")
+    print(f"\nPáginas con cambios en su última versión: {len(changes)}")
     if changes:
         print("Detalle: tor-osint diff <page_id>")
+    return 0
+
+
+def cmd_timeline(args: argparse.Namespace, config: Config) -> int:
+    with _db(config) as conn:
+        events = timeline(conn, args.limit, args.kind)
+    for event in reversed(events):
+        page = f" [página {event['page_id']}]" if event["page_id"] else ""
+        print(f"{event['at']}  {event['kind']:<8}{page} {event['summary']}")
+    print(f"\nEventos: {len(events)}")
     return 0
 
 
@@ -208,7 +241,7 @@ def cmd_watch(args: argparse.Namespace, config: Config) -> int:
             print(f"[+] Vigilancia {watch_id} añadida · {alerts} coincidencia(s) en la BD actual")
         elif args.watch_cmd == "rm":
             remove_watch(conn, args.watch_id)
-            print(f"[+] Vigilancia {args.watch_id} eliminada")
+            print(f"[+] Vigilancia {args.watch_id} retirada")
         elif args.watch_cmd == "scan":
             print(f"[+] Alertas nuevas: {scan_all(conn)}")
         else:
@@ -293,7 +326,7 @@ def cmd_tag(args: argparse.Namespace, config: Config) -> int:
 
 def cmd_audit(args: argparse.Namespace, config: Config) -> int:
     with _db(config) as conn:
-        rows = audit_entries(conn, args.limit)
+        rows = audit_entries(conn, args.limit, args.network)
     for row in reversed(rows):
         details = json.loads(row["details_json"])
         summary = " ".join(f"{k}={v}" for k, v in details.items())
@@ -315,18 +348,26 @@ def cmd_nvd_import(args: argparse.Namespace, config: Config) -> int:
 
 
 def cmd_verify(args: argparse.Namespace, config: Config) -> int:
-    result = verify_manifest(args.dir or config.results_dir)
+    result = verify_manifest(args.dir or config.results_dir, args.anchor)
     for name in result.ok:
         print(f"[ok]        {name}")
     for name in result.modified:
         print(f"[MODIFICADO] {name}")
     for name in result.missing:
         print(f"[FALTA]     {name}")
+    for name in result.unregistered:
+        print(f"[sin registrar] {name}")
+    if result.chain_broken_at:
+        print(f"[CADENA ROTA] a partir de la entrada {result.chain_broken_at[0]} del manifiesto")
+    if result.anchor_ok is not None:
+        print("[ok]        ancla reconocida" if result.anchor_ok else "[ANCLA]     NO coincide")
     verdict = "VERIFICACIÓN CORRECTA" if result.passed else "VERIFICACIÓN FALLIDA"
     print(
         f"\n{verdict}: {len(result.ok)} ok · {len(result.modified)} modificados · "
         f"{len(result.missing)} ausentes"
     )
+    if result.anchor_ok is None:
+        print("Integridad local. Sin --anchor no se detecta un manifiesto rehecho por completo.")
     with _db(config) as conn:
         audit(
             conn,
@@ -334,8 +375,38 @@ def cmd_verify(args: argparse.Namespace, config: Config) -> int:
             ok=len(result.ok),
             modified=len(result.modified),
             missing=len(result.missing),
+            chain_ok=not result.chain_broken_at,
+            anchor_ok=result.anchor_ok,
         )
     return 0 if result.passed else 1
+
+
+def cmd_anchor(args: argparse.Namespace, config: Config) -> int:
+    head, count = anchor(args.dir or config.results_dir)
+    with _db(config) as conn:
+        audit(conn, "anchor", head=head, entries=count)
+    print(head)
+    print(f"Entradas: {count}. Guarda este valor fuera de este equipo.", file=sys.stderr)
+    return 0
+
+
+def cmd_db(args: argparse.Namespace, config: Config) -> int:
+    with _db(config) as conn:
+        if args.db_cmd == "check":
+            problems = check_integrity(conn)
+            for problem in problems:
+                print(f"[!] {problem}")
+            print("Base de datos íntegra." if not problems else f"Problemas: {len(problems)}")
+            return 1 if problems else 0
+        if args.file.exists():
+            raise ValueError(f"ya existe {args.file}: elige otro nombre")
+        audit(conn, "db.backup", file=args.file.name)
+        args.file.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(str(args.file))) as copy:
+            conn.backup(copy)
+        args.file.chmod(0o600)
+    print(f"[+] Copia creada: {args.file}")
+    return 0
 
 
 COMMANDS = {
@@ -349,4 +420,7 @@ COMMANDS = {
     "audit": cmd_audit,
     "nvd-import": cmd_nvd_import,
     "verify": cmd_verify,
+    "anchor": cmd_anchor,
+    "db": cmd_db,
+    "timeline": cmd_timeline,
 }

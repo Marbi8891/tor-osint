@@ -15,15 +15,19 @@ concurrency:
 
 jobs:
   test:
-    name: Tests · Python ${{ matrix.python-version }}
-    runs-on: ubuntu-latest
+    name: Tests · Python ${{ matrix.python-version }} · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest]
         python-version: ['3.10', '3.11', '3.12', '3.13', '3.14']
+        include:
+          - os: windows-latest
+            python-version: '3.13'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -37,7 +41,81 @@ jobs:
       - name: Tests
         run: pytest
 
+  package:
+    name: Paquete reproducible
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Build twice and compare
+        run: |
+          pip install build==1.6.1
+          make dist-check
+      - name: Install the wheel in a clean environment
+        run: |
+          python -m venv /tmp/clean
+          /tmp/clean/bin/pip install dist/*.whl
+          cd /tmp
+          /tmp/clean/bin/tor-osint --version
+          /tmp/clean/bin/tor-osint --data-dir /tmp/d sources
+      - uses: actions/upload-artifact@v6
+        with:
+          name: dist
+          path: dist/
+
   docker:
+    name: Docker aislado
+    runs-on: ubuntu-latest
+    needs: test
+    timeout-minutes: 15
+    env:
+      TOR_OSINT_WEB_TOKEN: ci-only-token-0123456789
+    steps:
+      - uses: actions/checkout@v7
+      - name: Prepare
+        run: |
+          echo "TOR_OSINT_UID=$(id -u)" >> "$GITHUB_ENV"
+          echo "TOR_OSINT_GID=$(id -g)" >> "$GITHUB_ENV"
+          mkdir -p data results
+          printf '<title>Lab</title><p>CVE-2024-1234 en 203.0.113.7</p>' > data/lab.html
+      - name: Build and start (waits for the healthcheck)
+        run: docker compose up -d --build --wait web
+      - name: Web answers on loopback and requires a session
+        run: |
+          code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+          test "$(code http://127.0.0.1:8765/)" = 401
+          test "$(code -H 'Host: evil.example' http://127.0.0.1:8765/)" = 421
+          test "$(code -c jar "http://127.0.0.1:8765/login?token=$TOR_OSINT_WEB_TOKEN")" = 303
+          test "$(code -b jar http://127.0.0.1:8765/api/summary)" = 200
+      - name: Containers have no way out
+        run: |
+          probe="import socket; socket.create_connection(('1.1.1.1', 443), 5)"
+          python3 -c "$probe"   # el anfitrión sí sale: la prueba es válida
+          # "! orden" no detiene el paso con "set -e": hay que fallar de forma explícita.
+          blocked() { if "$@"; then echo "::error::hay salida: $*"; exit 1; fi; }
+          blocked docker compose exec -T web python -c "$probe"
+          blocked docker compose exec -T web python -c "import socket; socket.gethostbyname('github.com')"
+          blocked docker compose run --rm --entrypoint python cli -c "$probe"
+          # Contraprueba: con red de salida, la misma sonda sí conecta.
+          docker compose run --rm --entrypoint python query -c "$probe"
+      - name: Offline workflow and evidence verification
+        run: |
+          docker compose run --rm cli sources add reference Lab
+          docker compose run --rm cli import data/lab.html --source 1
+          docker compose run --rm cli export --format stix
+          docker compose run --rm cli report
+          docker compose run --rm cli verify
+          docker compose run --rm cli db check
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail=200
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
+
+  tor:
     name: Docker + Tor real
     runs-on: ubuntu-latest
     needs: test
@@ -46,35 +124,33 @@ jobs:
       # La onion oficial de The Tor Project: objetivo legítimo para una prueba de extremo a extremo.
       TORPROJECT_ONION: http://2gzyxa5ihm7nsggfxnu52rck2vv4rvmdlkiu3zzui5du4xyclen53wid.onion/
     steps:
-      - uses: actions/checkout@v4
-      - name: Build images
-        run: docker compose build
-      - name: Start Tor (waits for 100% bootstrap via healthcheck)
+      - uses: actions/checkout@v7
+      - name: Prepare
         run: |
           echo "TOR_OSINT_UID=$(id -u)" >> "$GITHUB_ENV"
           echo "TOR_OSINT_GID=$(id -g)" >> "$GITHUB_ENV"
-          TOR_OSINT_UID=$(id -u) TOR_OSINT_GID=$(id -g) docker compose up -d --wait --wait-timeout 600 tor
-      - name: tor-check through the real Tor network
-        run: docker compose run --rm cli tor-check
+          mkdir -p data results
+      - name: Build images
+        run: docker compose --profile tor build
+      - name: Start Tor (waits for 100% bootstrap via healthcheck)
+        run: docker compose up -d --wait --wait-timeout 600 tor
+      - name: The crawl container can only leave through Tor
+        run: |
+          probe="import socket; socket.create_connection(('1.1.1.1', 443), 5)"
+          if docker compose run --rm --entrypoint python crawl -c "$probe"; then
+            echo "::error::crawl sale sin pasar por Tor"; exit 1
+          fi
+          docker compose run --rm crawl tor-check
       - name: Crawl the Tor Project onion service
         run: |
           # Margen amplio: el primer circuito hacia una onion depende del estado de la red Tor.
-          docker compose run --rm cli crawl --timeout 120 --url "$TORPROJECT_ONION"
+          docker compose run --rm crawl crawl --timeout 120 --url "$TORPROJECT_ONION"
           docker compose run --rm cli iocs
-      - name: Report, STIX export and evidence verification
-        run: |
           docker compose run --rm cli report
-          docker compose run --rm cli export --format stix
           docker compose run --rm cli verify
-      - name: Web UI container answers on loopback only
-        run: |
-          docker compose up -d web
-          for i in $(seq 1 20); do curl -fsS -o /dev/null http://127.0.0.1:8765/ && break; sleep 1; done
-          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8765/)" = 200
-          test "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example' http://127.0.0.1:8765/)" = 421
       - name: Logs on failure
         if: failure()
-        run: docker compose logs --no-color --tail=200
+        run: docker compose --profile tor logs --no-color --tail=200
       - name: Tear down
         if: always()
-        run: docker compose down -v
+        run: docker compose --profile tor down -v
