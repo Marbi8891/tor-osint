@@ -1,6 +1,7 @@
 """Historial, cambios, FTS5, SimHash, HTML crudo, auditoría y migración desde v2."""
 
 import gzip
+import os
 import sqlite3
 import stat
 
@@ -78,7 +79,8 @@ def test_save_raw_is_compressed_private_and_idempotent(tmp_path):
     digest = save_raw(tmp_path / "raw", b"<p>secreto user:pass</p>")
     path = tmp_path / "raw" / f"{digest}.gz"
     assert gzip.decompress(path.read_bytes()) == b"<p>secreto user:pass</p>"
-    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    if os.name == "posix":  # Windows no tiene permisos POSIX
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert save_raw(tmp_path / "raw", b"<p>secreto user:pass</p>") == digest
 
 

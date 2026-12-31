@@ -60,7 +60,8 @@ def test_full_workflow(seeded, tmp_path):
     assert "CVE-2024-1234" in out and "Páginas con coincidencias: 2" in out
     _, out = run("iocs")
     assert "cve" in out and "email" in out
-    assert "example.com" in run("iocs", "--type", "domain")[1]
+    domains = run("iocs", "--type", "domain")[1].splitlines()
+    assert any(line.split()[3:4] == ["example.com"] for line in domains)
     _, out = run("iocs", "--match", "2024", "--min-pages", "2", "--source", "1")
     assert "CVE-2024-1234" in out and "8.8.8.8" not in out
     assert "listados: 0" in run("iocs", "--min-pages", "3")[1]
