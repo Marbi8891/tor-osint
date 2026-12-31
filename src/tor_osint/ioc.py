@@ -39,16 +39,19 @@ _LABEL = r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?"
 EMAIL_RE = re.compile(
     rf"(?<![\w.%+-])[a-zA-Z0-9._%+-]{{1,64}}@(?:{_LABEL}\.)+{_TLD}\b(?!\.[a-zA-Z0-9])"
 )
-# No debe ir precedido de '@' (eso es un email) ni seguido de '...@' (parte local de un email).
-DOMAIN_RE = re.compile(rf"(?<![\w.@-])(?:{_LABEL}\.)+{_TLD}\b(?![\w.-]*@)(?!\.?[\w-])")
+# Coste lineal: se parte el texto en tramos y solo se valida cada tramo. Una única regex de
+# dominio reintenta desde cada etiqueta y es cuadrática con texto hostil ("a.a.a.a…").
+_HOST_RUN_RE = re.compile(r"[\w.@-]+")
+DOMAIN_RE = re.compile(rf"(?:{_LABEL}\.)+{_TLD}")
+MAX_DOMAIN_LEN = 253
 URL_RE = re.compile(r"\bhttps?://[^\s<>'\"`(){}\[\]|\\^]+", re.IGNORECASE)
 _OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
 IPV4_RE = re.compile(rf"(?<![\d.]){_OCTET}(?:\.{_OCTET}){{3}}(?!\.?\d)")
 HASH_RE = re.compile(r"\b(?:[a-fA-F0-9]{64}|[a-fA-F0-9]{40}|[a-fA-F0-9]{32})\b")
 CVE_RE = re.compile(r"\bCVE-(\d{4})-(\d{4,7})\b", re.IGNORECASE)
-ONION_IN_TEXT_RE = re.compile(
-    r"\b(?:https?://)?(?:[a-z0-9-]+\.)*[a-z2-7]{56}\.onion\b[^\s<>'\"`(){}\[\]]*", re.IGNORECASE
-)
+_ONION_RE = re.compile(r"(?<![a-z2-7])[a-z2-7]{56}\.onion\b", re.IGNORECASE)
+_ONION_PREFIX_RE = re.compile(r"(?:https?://)?(?:[a-z0-9-]{1,63}\.){0,8}$", re.IGNORECASE)
+_ONION_SUFFIX_RE = re.compile(r"[^\s<>'\"`(){}\[\]]{0,2000}")
 
 BTC_BASE58_RE = re.compile(r"\b[13][1-9A-HJ-NP-Za-km-z]{25,34}\b")
 BTC_BECH32_RE = re.compile(r"\b(?:bc1|BC1)[02-9ac-hj-np-zAC-HJ-NP-Z]{11,71}\b")
@@ -138,7 +141,12 @@ def extract_domains(text: str) -> list[Ioc]:
     Incluye también los dominios de los emails encontrados.
     """
     found: dict[str, str] = {}
-    candidates = [m.group(0) for m in DOMAIN_RE.finditer(text)]
+    candidates = []
+    for match in _HOST_RUN_RE.finditer(text):
+        # Un tramo con '@' es un email; su dominio se añade más abajo.
+        run = match.group(0).rstrip(".")
+        if len(run) <= MAX_DOMAIN_LEN and "@" not in run and DOMAIN_RE.fullmatch(run):
+            candidates.append(run)
     candidates += [e.value.rsplit("@", 1)[1] for e in extract_emails(text)]
     for value in candidates:
         norm = normalize_domain(value)
@@ -196,7 +204,18 @@ def extract_cves(text: str) -> list[Ioc]:
 def extract_onion_urls(text: str, links: list[str] | None = None) -> list[Ioc]:
     """URLs .onion válidas (checksum v3) del texto y de los enlaces de la página."""
     found: dict[str, str] = {}
-    candidates = [_strip_trailing(m.group(0)) for m in ONION_IN_TEXT_RE.finditer(text)]
+    candidates = []
+    for match in _ONION_RE.finditer(text):
+        head = text[max(0, match.start() - 262) : match.start()]
+        prefix = _ONION_PREFIX_RE.search(head[-262:])
+        suffix = _ONION_SUFFIX_RE.match(text, match.end())
+        candidates.append(
+            _strip_trailing(
+                (prefix.group(0) if prefix else "")
+                + match.group(0)
+                + (suffix.group(0) if suffix else "")
+            )
+        )
     candidates += list(links or [])
     for value in candidates:
         url = value if "://" in value else f"http://{value}"

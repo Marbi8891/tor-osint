@@ -145,6 +145,26 @@ export async function api(path, { method = "GET", body } = {}) {
   return data;
 }
 
+/** Exporta por POST (genera evidencias, no puede ser un GET) y descarga el resultado. */
+export async function download(body) {
+  try {
+    const res = await fetch("/api/export", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-CSRF-Token": CSRF },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error((await res.json()).error || `HTTP ${res.status}`);
+    const name = /filename="([^"]+)"/.exec(res.headers.get("Content-Disposition") || "")?.[1] || "export";
+    const url = URL.createObjectURL(await res.blob());
+    h("a", { href: url, download: name }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    toast(`${name} generado y registrado en el manifiesto`);
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
 /** Ejecuta una acción POST mostrando el resultado; devuelve la respuesta o null. */
 export async function post(path, body, okMessage) {
   try {

@@ -3,7 +3,6 @@ import pytest
 from conftest import TORPROJECT_ONION, make_onion
 from tor_osint.sources import (
     is_valid_onion_url,
-    load_sources,
     normalize_onion_url,
     onion_version,
     parse_sources,
@@ -76,13 +75,3 @@ def test_parse_sources_skips_comments_invalid_and_duplicates():
     result = parse_sources(lines)
     assert result.valid == [f"http://{V3}.onion/"]
     assert result.rejected == [(5, "http://example.com/")]
-
-
-def test_load_sources_missing_file(tmp_path):
-    assert load_sources(tmp_path / "nope.txt").valid == []
-
-
-def test_load_sources_file(tmp_path):
-    path = tmp_path / "sources.txt"
-    path.write_text(f"http://{V3}.onion/\n", encoding="utf-8")
-    assert load_sources(path).valid == [f"http://{V3}.onion/"]

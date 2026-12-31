@@ -1,11 +1,10 @@
 import csv
 import json
 
-from tor_osint.crawler import build_record
-from tor_osint.database import store_page
+from tor_osint.collect import import_document
 from tor_osint.export import csv_safe, export_csv, export_json
+from tor_osint.registry import add_source
 from tor_osint.report import build_report, write_report
-from tor_osint.tor import FetchResult
 
 EVIL = b"""<html><head><title>&lt;script&gt;alert(1)&lt;/script&gt; Foro</title></head>
 <body><p>=HYPERLINK("http://evil") user@example.com:hunter22 CVE-2024-1234 8.8.8.8
@@ -13,8 +12,9 @@ EVIL = b"""<html><head><title>&lt;script&gt;alert(1)&lt;/script&gt; Foro</title>
 
 
 def seed(conn, url="http://a.onion/", body=EVIL):
-    result = FetchResult(url=url, final_url=url, status=200, content_type="text/html", content=body)
-    store_page(conn, build_record(url, result))
+    row = conn.execute("SELECT id FROM sources").fetchone()
+    source_id = row["id"] if row else add_source(conn, "reference", "lab")
+    import_document(conn, body, "x.html", source_id, url=url)
 
 
 # --- exportación ------------------------------------------------------------
@@ -51,7 +51,7 @@ def test_csv_safe():
 
 def test_report_escapes_untrusted_content(conn):
     seed(conn)
-    html = build_report(conn, source_count=3, generated_at="2026-10-08T00:00:00+00:00")
+    html = build_report(conn, generated_at="2026-10-08T00:00:00+00:00")
     assert "<script>alert(1)" not in html
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
     assert "<img" not in html and "onerror=alert" not in html.replace("onerror=alert(2)", "")
@@ -63,10 +63,10 @@ def test_report_escapes_untrusted_content(conn):
 def test_report_contains_required_sections(conn):
     seed(conn, "http://a.onion/", b"<p>igual CVE-2024-1234 admin@example.com</p>")
     seed(conn, "http://b.onion/", b"<p>igual CVE-2024-1234 admin@example.com</p>")
-    html = build_report(conn, source_count=2, generated_at="2026-10-08T00:00:00+00:00")
+    html = build_report(conn, generated_at="2026-10-08T00:00:00+00:00")
     for needle in [
         "2026-10-08T00:00:00+00:00",
-        "Fuentes configuradas",
+        "Fuentes registradas",
         "Páginas recopiladas",
         "Códigos HTTP",
         "Contenido duplicado",
@@ -88,9 +88,9 @@ def test_report_contains_required_sections(conn):
 
 def test_write_report_creates_file(conn, tmp_path):
     seed(conn)
-    out = write_report(conn, tmp_path / "out" / "report.html", source_count=1)
+    out = write_report(conn, tmp_path / "out" / "report.html")
     assert out.read_text(encoding="utf-8").startswith("<!doctype html>")
 
 
 def test_report_empty_db(conn):
-    assert "Sin datos." in build_report(conn, source_count=0)
+    assert "Sin datos." in build_report(conn)

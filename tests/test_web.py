@@ -1,47 +1,40 @@
-"""Pruebas de la interfaz web: servidor real en un puerto libre, Tor mockeado."""
+"""Pruebas de la interfaz web: servidor real en un puerto libre, proveedor simulado."""
 
 from __future__ import annotations
 
+import base64
 import http.client
 import json
+import re
+import socket
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
-from conftest import FakeResponse, FakeSession, make_onion
 from tor_osint.config import Config
-from tor_osint.tor import TOR_CHECK_URL, TorClient
-from tor_osint.web import is_loopback, make_server
+from tor_osint.web import GET_ROUTES, POST_ROUTES, RequestHandler, is_loopback, make_server
 
-A = f"http://{make_onion('web-a')}.onion/"
-B = f"http://{make_onion('web-b')}.onion/"
-LINKED = f"http://{make_onion('web-linked')}.onion/"
-PAGE = f"""<title>&lt;img src=x onerror=alert(1)&gt; ACME</title>
+PAGE = b"""<title>&lt;img src=x onerror=alert(1)&gt; ACME</title>
 <p>CVE-2024-1234 en 8.8.8.8, contacto sec@example.com:hunter22
-<a href="{LINKED}">m</a></p>""".encode()
+<a href="http://example.net/x">m</a></p>"""
+
+
+def start(config):
+    srv = make_server(config, "127.0.0.1", 0)
+    threading.Thread(target=srv.serve_forever, args=(0.02,), daemon=True).start()
+    return srv
 
 
 @pytest.fixture
-def server(tmp_path, monkeypatch):
-    routes = {
-        A: FakeResponse(body=PAGE),
-        B: FakeResponse(body=PAGE),
-        TOR_CHECK_URL: FakeResponse(json_data={"IsTor": True, "IP": "203.0.113.7"}),
-    }
-    original_init = TorClient.__init__
-
-    def fake_init(self, config, session=None, sleep=None, clock=None):
-        original_init(self, config, session=FakeSession(routes), sleep=lambda s: None)
-
-    monkeypatch.setattr(TorClient, "__init__", fake_init)
-    data = tmp_path / "data"
-    data.mkdir()
-    (data / "sources.txt").write_text(f"{A}\n{B}\n", encoding="utf-8")
-    config = Config(data_dir=data, results_dir=tmp_path / "results")
-    srv = make_server(config, "127.0.0.1", 0)
-    thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-    thread.start()
+def server(tmp_path, provider):
+    config = Config(
+        data_dir=tmp_path / "data",
+        results_dir=tmp_path / "results",
+        providers=frozenset({"crtsh"}),
+    )
+    srv = start(config)
     yield srv
     srv.shutdown()
     srv.server_close()
@@ -52,10 +45,11 @@ class Client:
         self.port = srv.server_address[1]
         self.token = srv.app.csrf_token
         self.host = f"127.0.0.1:{self.port}"
+        self.cookie = f"{srv.app.cookie_name}={srv.app.session_id}"
 
     def request(self, method, path, body=None, headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        hdrs = {"Host": self.host}
+        hdrs = {"Host": self.host, "Cookie": self.cookie}
         payload = None
         if method == "POST":
             hdrs.update({"Content-Type": "application/json", "X-CSRF-Token": self.token})
@@ -71,15 +65,32 @@ class Client:
         res, raw = self.request(method, path, body, headers)
         return res.status, json.loads(raw)
 
-    def crawl_and_wait(self):
-        status, _ = self.json("POST", "/api/crawl", {})
+    def seed(self):
+        """Dos páginas con el mismo contenido, importadas como haría el navegador."""
+        _, source = self.json("POST", "/api/sources", {"locator": "Foro de laboratorio"})
+        for path in ("a", "b"):
+            status, result = self.upload(PAGE, source["id"], f"http://lab.example/{path}")
+            assert status == 200, result
+        return source["id"]
+
+    def upload(self, content, source_id, url=None, filename="captura.html"):
+        body = {
+            "id": source_id,
+            "filename": filename,
+            "content": base64.b64encode(content).decode(),
+            "url": url,
+        }
+        return self.json("POST", "/api/import", body)
+
+    def collect_and_wait(self, body=None):
+        status, _ = self.json("POST", "/api/collect", body or {})
         assert status == 202
-        for _ in range(100):
-            _, job = self.json("GET", "/api/crawl")
+        for _ in range(200):
+            _, job = self.json("GET", "/api/collect")
             if job["state"] != "running":
                 return job
-            time.sleep(0.05)
-        raise AssertionError("el crawl no terminó")
+            time.sleep(0.02)
+        raise AssertionError("la recopilación no terminó")
 
 
 @pytest.fixture
@@ -123,7 +134,7 @@ def test_dns_rebinding_host_rejected(client):
 
 
 def test_post_requires_csrf_token(client):
-    status, data = client.json("POST", "/api/sources", {"url": A}, {"X-CSRF-Token": "malo"})
+    status, data = client.json("POST", "/api/sources", {"locator": "x"}, {"X-CSRF-Token": "malo"})
     assert status == 403 and "CSRF" in data["error"]
 
 
@@ -162,25 +173,96 @@ def test_unknown_routes(client):
     assert client.json("POST", "/api/nope")[0] == 404
 
 
+# --- sesión local ------------------------------------------------------------------------
+
+
+def test_every_route_requires_the_session(client):
+    no_cookie = {"Cookie": ""}
+    for path in ["/", "/report", "/static/app.js", "/api/pages/1", *GET_ROUTES]:
+        res, raw = client.request("GET", path, headers=no_cookie)
+        assert res.status == 401, path
+        assert client.token.encode() not in raw, path
+    for path in ["/api/export", *POST_ROUTES]:
+        assert client.request("POST", path, {}, headers=no_cookie)[0].status == 401, path
+    bad = {"Cookie": client.cookie[:-1] + "ñ".encode().decode("latin-1")}
+    assert client.request("GET", "/", headers=bad)[0].status == 401
+
+
+def test_login_sets_a_strict_cookie(client, server):
+    path = "/" + server.app.login_path()
+    res, _ = client.request("GET", path, headers={"Cookie": ""})
+    assert res.status == 303 and res.getheader("Location") == "/"
+    cookie = res.getheader("Set-Cookie")
+    assert "HttpOnly" in cookie and "SameSite=Strict" in cookie
+    assert server.app.access_token not in cookie
+    session = cookie.split(";")[0]
+    assert client.request("GET", "/", headers={"Cookie": session})[0].status == 200
+    for token in ("", "malo", "%C3%B1"):
+        res, _ = client.request("GET", f"/login?token={token}", headers={"Cookie": ""})
+        assert res.status == 403 and res.getheader("Set-Cookie") is None
+
+
+def test_access_token_from_environment(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOR_OSINT_WEB_TOKEN", "corta")
+    with pytest.raises(ValueError, match="TOR_OSINT_WEB_TOKEN"):
+        make_server(Config(data_dir=tmp_path), port=0)
+    monkeypatch.setenv("TOR_OSINT_WEB_TOKEN", "x" * 24)
+    srv = make_server(Config(data_dir=tmp_path), port=0)
+    assert srv.app.valid_token("x" * 24)
+    srv.server_close()
+
+
+@pytest.mark.parametrize("site", ["cross-site", "same-site"])
+def test_requests_from_other_sites_are_rejected(client, site):
+    """Incluye otra aplicación en localhost: para el navegador es "same-site"."""
+    assert client.request("GET", "/api/summary", headers={"Sec-Fetch-Site": site})[0].status == 403
+
+
+def test_get_never_generates_evidence(client, server):
+    client.seed()
+    assert client.request("GET", "/api/export?format=json")[0].status == 404
+    assert not server.app.config.results_dir.exists()
+
+
+def test_non_ascii_csrf_token_is_a_403(client):
+    status, _ = client.json("POST", "/api/report", {}, {"X-CSRF-Token": "\xf1"})
+    assert status == 403
+
+
+def test_deeply_nested_json_is_a_400(client):
+    conn = http.client.HTTPConnection("127.0.0.1", client.port, timeout=5)
+    headers = {"Cookie": client.cookie, "X-CSRF-Token": client.token}
+    headers["Content-Type"] = "application/json"
+    conn.request("POST", "/api/report", b"[" * 60_000, headers)
+    assert conn.getresponse().status == 400
+    conn.close()
+
+
+def test_stalled_client_is_disconnected(client, monkeypatch):
+    monkeypatch.setattr(RequestHandler, "timeout", 0.2)
+    with socket.create_connection(("127.0.0.1", client.port), timeout=5) as sock:
+        sock.sendall(b"GET / HTTP/1.1\r\nHost: x")  # nunca termina
+        assert sock.recv(100) == b""
+
+
+def test_frontend_only_calls_existing_endpoints():
+    """La interfaz y la API no se pueden desincronizar sin que falle un test."""
+    static = Path(__file__).parents[1] / "src" / "tor_osint" / "static"
+    source = "".join(p.read_text("utf-8") for p in static.glob("*.js"))
+    used = {u.rstrip("/") for u in re.findall(r"/api/[a-z-]+(?:/[a-z-]+)?", source)}
+    known = {*GET_ROUTES, *POST_ROUTES, "/api/export"}
+    assert used <= known, used - known
+
+
 # --- funcionalidad ----------------------------------------------------------
 
 
-def test_tor_check_hides_ip_unless_requested(client):
-    status, data = client.json("POST", "/api/tor-check", {})
-    assert status == 200 and data["is_tor"] is True and data["ip"] is None
-    _, data = client.json("POST", "/api/tor-check", {"show_ip": True})
-    assert data["ip"] == "203.0.113.7"
-
-
-def test_full_workflow(client, server):
+def test_full_workflow(client):
     _, summary = client.json("GET", "/api/summary")
-    assert summary["sources"] == 2 and summary["pages"] == 0
-
-    job = client.crawl_and_wait()
-    assert job["state"] == "done" and len(job["stored"]) == 2 and job["current"] == 2
-
+    assert summary["sources"] == 0 and summary["pages"] == 0
+    client.seed()
     _, summary = client.json("GET", "/api/summary")
-    assert summary["pages"] == 2 and summary["duplicates"] == 1
+    assert summary["pages"] == 2 and summary["duplicates"] == 1 and summary["sources"] == 1
 
     _, pages = client.json("GET", "/api/pages?limit=1")
     assert pages["total"] == 2 and len(pages["items"]) == 1
@@ -190,7 +272,7 @@ def test_full_workflow(client, server):
     assert "hunter22" not in json.dumps(page)  # credencial redactada
     # Dato crudo: es el frontend quien lo pinta siempre como texto.
     assert "<img src=x onerror=alert(1)>" in page["title"]
-    assert {i["type"] for i in page["iocs"]} >= {"cve", "ipv4", "email", "onion"}
+    assert {i["type"] for i in page["iocs"]} >= {"cve", "ipv4", "email"}
     assert client.json("GET", "/api/pages/999")[0] == 404
 
     _, res = client.json("GET", "/api/search?q=acme")
@@ -202,42 +284,81 @@ def test_full_workflow(client, server):
 
     _, res = client.json("GET", "/api/iocs?type=hash")
     assert res["items"] == []
-    _, res = client.json("GET", "/api/iocs?type=cve")
+    _, res = client.json("GET", "/api/iocs?type=cve&min_pages=2&match=2024&since=2020-01-01")
     assert res["items"][0]["value"] == "CVE-2024-1234"
+    assert client.json("GET", "/api/iocs?min_pages=3")[1]["items"] == []
     assert client.json("GET", "/api/iocs?type=bogus")[0] == 400
+    assert client.json("GET", "/api/iocs?since=ayer")[0] == 400
 
     _, res = client.json("GET", "/api/related?value=cve-2024-1234")
-    assert len({r["page_id"] for r in res["items"]}) == 2
+    assert len({r["page_id"] for r in res["items"]}) == 2 and len(res["history"]) == 2
 
     _, res = client.json("GET", "/api/duplicates")
     assert len(res["items"]) == 1 and len(res["items"][0]["urls"]) == 2
+    _, res = client.json("GET", "/api/timeline?kind=version")
+    assert len(res["items"]) == 2
+    assert client.json("GET", "/api/timeline?kind=x")[0] == 400
 
-    _, res = client.json("GET", "/api/sources")
-    assert [d["value"] for d in res["discovered"]] == [LINKED]
 
-
-def test_add_source_validation(client, server):
-    status, data = client.json("POST", "/api/sources", {"url": "http://example.com/"})
-    assert status == 400
-    new = f"http://{make_onion('web-new')}.onion/"
-    status, data = client.json("POST", "/api/sources", {"url": new})
-    assert status == 200 and data["added"] == new
-    status, data = client.json("POST", "/api/sources", {"url": new})
-    assert status == 400 and "ya está" in data["error"]
+def test_source_management(client):
+    status, data = client.json("POST", "/api/sources", {"provider": "crtsh", "locator": "a.com"})
+    assert status == 200
+    sid = data["id"]
+    assert client.json("POST", "/api/sources", {"provider": "x", "locator": "a.com"})[0] == 400
+    assert client.json("POST", "/api/sources", {"locator": 5})[0] == 400
+    assert client.json("POST", "/api/sources/update", {"id": sid, "status": "paused"})[0] == 200
+    assert client.json("POST", "/api/sources/update", {"id": "1", "status": "paused"})[0] == 400
+    assert client.json("POST", "/api/collect", {})[0] == 400  # nada activo
     _, data = client.json("GET", "/api/sources")
-    assert new in data["valid"]
+    assert data["items"][0]["status"] == "paused"
+    assert [p["id"] for p in data["providers"] if p["enabled"]] == ["crtsh"]
+    assert client.json("POST", "/api/sources/delete", {"id": sid})[0] == 200
+    _, data = client.json("GET", f"/api/sources/{sid}/history")
+    assert len(data["items"]) == 3
 
 
-def test_crawl_explicit_urls_and_validation(client):
-    assert client.json("POST", "/api/crawl", {"urls": ["http://example.com/"]})[0] == 400
-    assert client.json("POST", "/api/crawl", {"urls": "no-lista"})[0] == 400
-    status, job = client.json("POST", "/api/crawl", {"urls": [A]})
-    assert status == 202 and job["total"] == 1
+def test_collect_runs_saved_queries(client, provider):
+    client.json("POST", "/api/sources", {"provider": "crtsh", "locator": "example.com"})
+    job = client.collect_and_wait()
+    assert job["state"] == "done" and job["new"] == 1 and job["failed"] == []
+    assert provider["calls"] == ["https://crt.sh/?q=example.com&output=json"]
+    assert client.json("POST", "/api/collect", {"source_ids": "1"})[0] == 400
+    assert client.json("POST", "/api/collect", {"source_ids": [99]})[0] == 400
+
+
+def test_collect_is_refused_without_enabled_providers(tmp_path, provider):
+    srv = start(Config(data_dir=tmp_path / "data"))
+    try:
+        offline = Client(srv)
+        offline.json("POST", "/api/sources", {"provider": "crtsh", "locator": "example.com"})
+        status, data = offline.json("POST", "/api/collect", {})
+        assert status == 409 and "desactivadas" in data["error"]
+        assert provider["calls"] == []
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_import_validation(client):
+    sid = client.seed()
+    assert client.upload(b"x", sid, filename="a.exe")[0] == 400
+    assert client.upload(b"x", 99)[0] == 400
+    bad = {"id": sid, "filename": "a.txt", "content": "***"}
+    assert client.json("POST", "/api/import", bad)[0] == 400
+    big = b"a" * 200_000  # por encima del límite general de 64 KiB, permitido solo aquí
+    assert client.upload(big, sid, filename="a.txt")[0] == 200
+    status, _ = client.json("POST", "/api/notes", {"body": "a" * 70_000})
+    assert status == 413
+
+
+def test_settings_show_effective_configuration(client):
+    _, data = client.json("GET", "/api/settings")
+    assert data["delay"] == 5 and data["max_queries"] == 25
 
 
 def test_report_and_exports(client):
     assert client.request("GET", "/report")[0].status == 404
-    client.crawl_and_wait()
+    client.seed()
     status, data = client.json("POST", "/api/report", {})
     assert status == 200 and data["url"] == "/report"
     res, raw = client.request("GET", "/report")
@@ -245,12 +366,12 @@ def test_report_and_exports(client):
     assert res.getheader("Content-Security-Policy").startswith("default-src 'none'")
     assert b"<img src=x" not in raw
 
-    res, raw = client.request("GET", "/api/export?format=json")
+    res, raw = client.request("POST", "/api/export", {"format": "json"})
     assert "attachment" in res.getheader("Content-Disposition")
     assert len(json.loads(raw)["pages"]) == 2
-    res, raw = client.request("GET", "/api/export?format=csv&table=iocs")
+    res, raw = client.request("POST", "/api/export", {"format": "csv", "table": "iocs"})
     assert res.getheader("Content-Type").startswith("text/csv") and b"normalized_value" in raw
-    assert client.request("GET", "/api/export?format=xml")[0].status == 400
+    assert client.request("POST", "/api/export", {"format": "xml"})[0].status == 400
 
 
 # --- investigación (fase F) -------------------------------------------------------------
@@ -262,8 +383,7 @@ def test_research_endpoints(client, server):
     assert client.json("POST", "/api/watch", {"kind": "term", "value": "acme"})[0] == 400
     assert client.json("POST", "/api/watch", {"kind": "nope", "value": "acme"})[0] == 400
 
-    job = client.crawl_and_wait()
-    assert job["new"] == 2 and job["alerts"] == 2
+    client.seed()
 
     _, summary = client.json("GET", "/api/summary")
     assert summary["open_alerts"] == 2 and summary["recent_changes"] == []
@@ -340,28 +460,41 @@ def test_research_endpoints(client, server):
 
     _, audit = client.json("GET", "/api/audit")
     actions = {e["action"] for e in audit["items"]}
-    assert {"crawl", "watch.add", "alerts.ack", "note.add", "tag.add"} <= actions
+    assert {"source.run", "watch.add", "alerts.ack", "note.add", "tag.add"} <= actions
 
 
 def test_stix_misp_export_and_verify(client):
-    client.crawl_and_wait()
-    res, raw = client.request("GET", "/api/export?format=stix")
+    client.seed()
+    res, raw = client.request("POST", "/api/export", {"format": "stix"})
     bundle = json.loads(raw)
     assert bundle["type"] == "bundle" and "results.stix.json" in res.getheader(
         "Content-Disposition"
     )
-    res, raw = client.request("GET", "/api/export?format=misp")
+    res, raw = client.request("POST", "/api/export", {"format": "misp"})
     assert "Event" in json.loads(raw)
     status, data = client.json("POST", "/api/report", {})
     assert len(data["sha256"]) == 64
     status, data = client.json("POST", "/api/verify", {})
     assert status == 200 and data["passed"] and len(data["ok"]) == 3
+    assert data["anchor_ok"] is None and len(data["head"]) == 64
+    _, again = client.json("POST", "/api/verify", {"anchor": data["head"]})
+    assert again["anchor_ok"] is True
+    _, other = client.json("POST", "/api/verify", {"anchor": "0" * 63 + "1"})
+    assert not other["passed"]
 
 
 def test_frontend_modules_served(client):
     res, raw = client.request("GET", "/")
     assert b'type="module" src="/static/app.js"' in raw
-    for name in ("app.js", "core.js", "status.js", "views.js", "research.js", "style.css"):
+    for name in (
+        "app.js",
+        "core.js",
+        "sources.js",
+        "status.js",
+        "views.js",
+        "research.js",
+        "style.css",
+    ):
         res, _ = client.request("GET", f"/static/{name}")
         assert res.status == 200, name
 
@@ -379,7 +512,7 @@ def test_frontend_never_injects_html():
         "eval(",
         "new Function",
     )
-    for name in ("app.js", "core.js", "status.js", "views.js", "research.js"):
+    for name in ("app.js", "core.js", "sources.js", "status.js", "views.js", "research.js"):
         code_lines = [
             line
             for line in static.joinpath(name).read_text("utf-8").splitlines()

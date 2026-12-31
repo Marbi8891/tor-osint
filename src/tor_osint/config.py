@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import __version__
+from .passive_policy import MAX_TIMEOUT, PROVIDERS
 
-USER_AGENT = f"tor-osint/{__version__} (research client; +local-lab)"
+log = logging.getLogger(__name__)
+
+USER_AGENT = f"tor-osint/{__version__} (+https://github.com/Marbi8891/tor-osint)"
 
 # Límites duros: ni el entorno ni la CLI pueden superarlos.
 MAX_ALLOWED_BYTES = 20 * 1024 * 1024
-MAX_ALLOWED_TIMEOUT = 300
-MIN_DELAY = 0.5
-MAX_REDIRECTS = 5
+MIN_DELAY = 1.0
+MAX_QUERIES = 200
+LEGACY_VARS = ("TOR_SOCKS", "TOR_TIMEOUT", "TOR_DELAY", "TOR_MAX_BYTES", "TOR_MAX_URLS")
 
 
 class ConfigError(ValueError):
@@ -24,20 +28,16 @@ class ConfigError(ValueError):
 
 @dataclass(frozen=True)
 class Config:
-    """Configuración inmutable de una ejecución."""
+    """Configuración inmutable de una ejecución. Por defecto no hay ninguna salida a la red."""
 
-    socks: str = "127.0.0.1:9050"
-    # La primera conexión a un servicio onion (descriptor + circuito de rendezvous) suele
-    # superar 30 s con un cliente Tor recién arrancado: 60 s evita falsos fallos.
-    timeout: int = 60
-    delay: float = 2.0
-    max_bytes: int = 2 * 1024 * 1024
-    max_urls: int = 100
-    max_redirects: int = MAX_REDIRECTS
+    providers: frozenset[str] = frozenset()
+    timeout: float = 30.0
+    delay: float = 5.0  # GDELT pide un máximo de una consulta cada 5 s
+    max_bytes: int = 5 * 1024 * 1024
+    max_queries: int = 25
     data_dir: Path = field(default_factory=lambda: Path("data"))
     results_dir: Path = field(default_factory=lambda: Path("results"))
     db_path: Path | None = None
-    sources_path: Path | None = None
 
     @property
     def database(self) -> Path:
@@ -45,20 +45,9 @@ class Config:
         return self.db_path or self.data_dir / "results.db"
 
     @property
-    def sources(self) -> Path:
-        """Ruta efectiva del fichero de fuentes."""
-        return self.sources_path or self.data_dir / "sources.txt"
-
-    @property
     def raw_dir(self) -> Path:
-        """Directorio del HTML original (solo con ``crawl --save-raw``)."""
+        """Directorio de los originales sin redactar (solo con ``--save-raw``)."""
         return self.data_dir / "raw"
-
-    @property
-    def proxy_url(self) -> str:
-        """URL del proxy SOCKS5 con resolución DNS remota (socks5h)."""
-        host, port = parse_socks(self.socks)
-        return f"socks5h://{host}:{port}"
 
     def with_overrides(self, **overrides: object) -> Config:
         """Devuelve una copia con los valores no nulos de ``overrides`` aplicados y validada."""
@@ -67,29 +56,26 @@ class Config:
 
     def validated(self) -> Config:
         """Valida los valores y devuelve ``self``; lanza ``ConfigError`` si algo no es válido."""
-        parse_socks(self.socks)
-        if not 1 <= self.timeout <= MAX_ALLOWED_TIMEOUT:
-            raise ConfigError(f"timeout debe estar entre 1 y {MAX_ALLOWED_TIMEOUT} s")
-        if self.delay < MIN_DELAY:
-            raise ConfigError(f"delay mínimo: {MIN_DELAY} s (rate limiting)")
+        unknown = self.providers - PROVIDERS.keys()
+        if unknown:
+            raise ConfigError(
+                f"proveedor desconocido: {', '.join(sorted(unknown))} "
+                f"(disponibles: {', '.join(PROVIDERS)})"
+            )
+        if not 1 <= self.timeout <= MAX_TIMEOUT:
+            raise ConfigError(f"timeout debe estar entre 1 y {MAX_TIMEOUT:.0f} s")
+        if not MIN_DELAY <= self.delay <= 3600:
+            raise ConfigError(f"delay debe estar entre {MIN_DELAY:.0f} y 3600 s")
         if not 1024 <= self.max_bytes <= MAX_ALLOWED_BYTES:
             raise ConfigError(f"max_bytes debe estar entre 1024 y {MAX_ALLOWED_BYTES}")
-        if not 1 <= self.max_urls <= 10_000:
-            raise ConfigError("max_urls debe estar entre 1 y 10000")
-        if not 0 <= self.max_redirects <= MAX_REDIRECTS:
-            raise ConfigError(f"max_redirects debe estar entre 0 y {MAX_REDIRECTS}")
+        if not 1 <= self.max_queries <= MAX_QUERIES:
+            raise ConfigError(f"max_queries debe estar entre 1 y {MAX_QUERIES}")
         return self
 
 
-def parse_socks(value: str) -> tuple[str, int]:
-    """Parsea ``host:port`` y valida el puerto."""
-    host, sep, port_s = value.strip().rpartition(":")
-    if not sep or not host or not port_s.isdigit():
-        raise ConfigError(f"TOR_SOCKS inválido (esperado host:puerto): {value!r}")
-    port = int(port_s)
-    if not 1 <= port <= 65535:
-        raise ConfigError(f"puerto SOCKS fuera de rango: {port}")
-    return host, port
+def parse_providers(value: str) -> frozenset[str]:
+    """Lista separada por comas de proveedores habilitados."""
+    return frozenset(part.strip().lower() for part in value.split(",") if part.strip())
 
 
 def _env_number(env: Mapping[str, str], name: str, cast: type, default: float) -> float:
@@ -103,13 +89,16 @@ def _env_number(env: Mapping[str, str], name: str, cast: type, default: float) -
 
 
 def load_config(env: Mapping[str, str] | None = None) -> Config:
-    """Construye la configuración a partir de variables de entorno (``TOR_*``)."""
+    """Construye la configuración a partir de variables de entorno (``TOR_OSINT_*``)."""
     env = os.environ if env is None else env
+    legacy = [name for name in LEGACY_VARS if env.get(name)]
+    if legacy:
+        log.warning("Variables sin efecto desde la versión 1.0: %s", ", ".join(legacy))
     base = Config()
     return Config(
-        socks=env.get("TOR_SOCKS", base.socks),
-        timeout=int(_env_number(env, "TOR_TIMEOUT", int, base.timeout)),
-        delay=float(_env_number(env, "TOR_DELAY", float, base.delay)),
-        max_bytes=int(_env_number(env, "TOR_MAX_BYTES", int, base.max_bytes)),
-        max_urls=int(_env_number(env, "TOR_MAX_URLS", int, base.max_urls)),
+        providers=parse_providers(env.get("TOR_OSINT_PROVIDERS", "")),
+        timeout=float(_env_number(env, "TOR_OSINT_TIMEOUT", float, base.timeout)),
+        delay=float(_env_number(env, "TOR_OSINT_DELAY", float, base.delay)),
+        max_bytes=int(_env_number(env, "TOR_OSINT_MAX_BYTES", int, base.max_bytes)),
+        max_queries=int(_env_number(env, "TOR_OSINT_MAX_QUERIES", int, base.max_queries)),
     ).validated()

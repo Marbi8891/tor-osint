@@ -3,6 +3,8 @@
 Modelo de amenazas: la interfaz corre en la máquina del investigador y muestra
 contenido remoto no confiable. Por eso:
 
+- exige una sesión: la URL con clave que imprime ``tor-osint web`` la abre con una cookie
+  ``HttpOnly; SameSite=Strict`` (loopback no protege frente a otros usuarios del equipo);
 - solo escucha en loopback y valida la cabecera ``Host`` (frente a DNS rebinding);
 - toda petición POST exige ``Content-Type: application/json`` y un token CSRF
   aleatorio por proceso (y, si viene, un ``Origin`` propio);
@@ -12,6 +14,8 @@ contenido remoto no confiable. Por eso:
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hmac
 import ipaddress
 import json
@@ -25,22 +29,24 @@ import threading
 from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from http import HTTPStatus
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
+from socketserver import TCPServer
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 from . import __version__
 from .changes import recent_changes
+from .collect import StoreResult, collect_all, import_document
 from .config import Config
-from .crawler import crawl
-from .custody import record_artifact
+from .custody import save_artifact
 from .database import (
     connect,
     count_pages,
-    discovered_onions,
     get_page,
     has_fts,
+    ioc_history,
     ioc_type_counts,
     ioc_values,
     list_pages,
@@ -51,24 +57,33 @@ from .database import (
 )
 from .dedup import find_duplicates
 from .enrich import cve_details
-from .export import export_csv, export_json
-from .interop import export_misp, export_stix
+from .interop import export_artifacts
 from .ioc import CLI_IOC_TYPES, candidate_normalizations, normalize_any
 from .notes import list_notes, tags_for
+from .provider_client import ProviderClient
+from .registry import (
+    add_source,
+    get_source,
+    list_sources,
+    provider_catalog,
+    remove_source,
+    source_history,
+    update_source,
+)
 from .report import write_report
 from .search import regex_search, search_fts, search_text
-from .sources import add_source, is_valid_onion_url, load_sources, normalize_onion_url
-from .tor import TorClient
 from .watch import count_open_alerts
 from .web_research import ResearchApi
 
 log = logging.getLogger(__name__)
 
 MAX_BODY_BYTES = 64 * 1024
+MAX_IMPORT_BODY_BYTES = 14 * 1024 * 1024  # ~10 MiB de documento en base64
 MAX_PAGE_TEXT = 100_000
 STATIC_FILES = {
     "/static/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/static/core.js": ("core.js", "text/javascript; charset=utf-8"),
+    "/static/sources.js": ("sources.js", "text/javascript; charset=utf-8"),
     "/static/status.js": ("status.js", "text/javascript; charset=utf-8"),
     "/static/views.js": ("views.js", "text/javascript; charset=utf-8"),
     "/static/research.js": ("research.js", "text/javascript; charset=utf-8"),
@@ -79,7 +94,21 @@ APP_CSP = (
     "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
 REPORT_CSP = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+TOKEN_ENV = "TOR_OSINT_WEB_TOKEN"  # noqa: S105 - nombre de la variable, no un secreto
+MIN_TOKEN_LEN = 16
+EXPORT_FILES = {
+    "json": ("results.json", "application/json; charset=utf-8"),
+    "csv": ("results.csv", "text/csv; charset=utf-8"),
+    "stix": ("results.stix.json", "application/json; charset=utf-8"),
+    "misp": ("results.misp.json", "application/json; charset=utf-8"),
+}
+LOGIN_HTML = """<!doctype html><html lang="es"><head><meta charset="utf-8"><title>tor-osint</title>
+<link rel="stylesheet" href="/static/style.css"></head><body><main><h1>Sesión no iniciada</h1>
+<p>Abre el enlace completo que imprime <code>tor-osint web</code> en la terminal
+(en Docker: <code>docker compose logs web</code>). Contiene la clave de esta sesión.</p>
+</main></body></html>"""
 _PAGE_RE = re.compile(r"^/api/pages/(\d{1,12})(/history)?$")
+_SOURCE_RE = re.compile(r"^/api/sources/(\d{1,12})/history$")
 
 
 class HttpError(Exception):
@@ -92,15 +121,15 @@ class HttpError(Exception):
 
 
 @dataclass
-class CrawlJob:
-    """Estado del crawl en segundo plano (solo uno a la vez)."""
+class CollectJob:
+    """Estado de la recopilación en segundo plano (solo una a la vez)."""
 
     state: str = "idle"  # idle | running | done | error
     started_at: str | None = None
     finished_at: str | None = None
     total: int = 0
     current: int = 0
-    current_url: str | None = None
+    current_name: str | None = None
     stored: list[str] = field(default_factory=list)
     failed: list[tuple[str, str]] = field(default_factory=list)
     skipped: int = 0
@@ -146,15 +175,30 @@ class WebApp(ResearchApi):
     def __init__(self, config: Config) -> None:
         self.config = config
         self.csrf_token = secrets.token_urlsafe(32)
+        self.access_token = os.environ.get(TOKEN_ENV) or secrets.token_urlsafe(24)
+        if len(self.access_token) < MIN_TOKEN_LEN:
+            raise ValueError(f"{TOKEN_ENV} debe tener al menos {MIN_TOKEN_LEN} caracteres")
+        self.session_id = secrets.token_urlsafe(32)
+        self.cookie_name = "tor_osint"
+        self.client = ProviderClient(config)
         self.allowed_hosts: set[str] = set()
-        self.job = CrawlJob()
+        self.job = CollectJob()
         self._job_lock = threading.Lock()
 
     def set_port(self, *ports: int) -> None:
         """Fija los valores válidos de la cabecera Host (loopback) para los puertos dados."""
+        self.cookie_name = f"tor_osint_{ports[0]}"  # las cookies no distinguen puertos
         self.allowed_hosts = {
             f"{host}:{port}" for port in ports for host in ("127.0.0.1", "localhost", "[::1]")
         }
+
+    def login_path(self) -> str:
+        """Ruta (sin barra inicial) que abre la sesión en el navegador."""
+        return "login?" + urlencode({"token": self.access_token})
+
+    def valid_token(self, token: str) -> bool:
+        """Compara la clave de acceso en tiempo constante."""
+        return hmac.compare_digest(token.encode(), self.access_token.encode())
 
     def db(self) -> closing[sqlite3.Connection]:
         """Conexión nueva por petición (el servidor atiende cada petición en un hilo)."""
@@ -176,34 +220,51 @@ class WebApp(ResearchApi):
 
     def summary(self) -> dict[str, Any]:
         """Datos del panel principal."""
-        sources = load_sources(self.config.sources)
         with self.db() as conn:
+            sources = list_sources(conn)
             types = ioc_type_counts(conn)
             return {
                 "open_alerts": count_open_alerts(conn),
                 "recent_changes": recent_changes(conn, 10),
                 "version": __version__,
-                "sources": len(sources.valid),
-                "rejected_sources": len(sources.rejected),
+                "sources": len(sources),
+                "active_queries": sum(
+                    s["kind"] == "provider" and s["status"] == "active" for s in sources
+                ),
+                "providers": provider_catalog(self.config.providers),
                 "pages": count_pages(conn),
                 "duplicates": len(find_duplicates(conn)),
                 "iocs_distinct": sum(t[1] for t in types),
                 "ioc_types": [{"type": t, "distinct": d, "total": n} for t, d, n in types],
                 "status_counts": [{"status": s, "pages": n} for s, n in status_counts(conn)],
-                "socks": self.config.socks,
                 "database": str(self.config.database),
             }
 
     def sources(self) -> dict[str, Any]:
-        """Fuentes válidas, líneas rechazadas y .onion descubiertas no incluidas."""
-        result = load_sources(self.config.sources)
+        """Fuentes registradas y catálogo de proveedores."""
         with self.db() as conn:
-            discovered = _rows(discovered_onions(conn, result.valid))
+            return {
+                "items": _rows(list_sources(conn)),
+                "providers": provider_catalog(self.config.providers),
+            }
+
+    def source_events(self, source_id: int) -> dict[str, Any]:
+        """Historial de una fuente."""
+        with self.db() as conn:
+            return {"items": source_history(conn, source_id)}
+
+    def settings(self) -> dict[str, Any]:
+        """Configuración efectiva de esta ejecución (solo lectura)."""
+        config = self.config
         return {
-            "file": str(self.config.sources),
-            "valid": result.valid,
-            "rejected": [{"line": n, "value": v} for n, v in result.rejected],
-            "discovered": discovered,
+            "version": __version__,
+            "database": str(config.database),
+            "results_dir": str(config.results_dir),
+            "providers": provider_catalog(config.providers),
+            "timeout": config.timeout,
+            "delay": config.delay,
+            "max_bytes": config.max_bytes,
+            "max_queries": config.max_queries,
         }
 
     def pages(self, query: dict[str, list[str]]) -> dict[str, Any]:
@@ -266,9 +327,19 @@ class WebApp(ResearchApi):
         if ioc_type is not None and ioc_type not in CLI_IOC_TYPES:
             raise HttpError(HTTPStatus.BAD_REQUEST, "tipo de IOC desconocido")
         limit = _int_param(query, "limit", 200, 1, 5000)
+        text = {
+            k: query.get(k, [""])[0].strip() or None for k in ("match", "since", "until", "tag")
+        }
+        for name in ("since", "until"):
+            if text[name] and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", text[name]):
+                raise HttpError(HTTPStatus.BAD_REQUEST, f"{name} debe tener formato AAAA-MM-DD")
+        source = _int_param(query, "source", 0, 0, 10**12) or None
+        min_pages = _int_param(query, "min_pages", 1, 1, 100_000)
         with self.db() as conn:
             types = ioc_type_counts(conn)
-            items = _rows(ioc_values(conn, ioc_type, limit=limit))
+            items = _rows(
+                ioc_values(conn, ioc_type, limit, min_pages=min_pages, source_id=source, **text)
+            )
             cvss = cve_details(conn, [i["value"] for i in items if i["type"] == "cve"])
         for item in items:
             if item["value"] in cvss:
@@ -284,6 +355,7 @@ class WebApp(ResearchApi):
         ioc_type, normalized = normalize_any(value)
         with self.db() as conn:
             rows = pages_for_ioc(conn, candidate_normalizations(value))
+            history = _rows(ioc_history(conn, candidate_normalizations(value)))
             notes = _rows(list_notes(conn, "ioc", value))
             tags = tags_for(conn, "ioc", value)
             cvss = cve_details(conn, [normalized]).get(normalized) if ioc_type == "cve" else None
@@ -292,6 +364,7 @@ class WebApp(ResearchApi):
             "normalized": normalized,
             "type": ioc_type,
             "items": _rows(rows),
+            "history": history,
             "notes": notes,
             "tags": tags,
             "cvss": cvss,
@@ -302,26 +375,15 @@ class WebApp(ResearchApi):
         with self.db() as conn:
             return {"items": [asdict(g) for g in find_duplicates(conn)]}
 
-    def export(self, query: dict[str, list[str]]) -> tuple[bytes, str, str]:
+    def export(self, body: dict[str, Any]) -> tuple[bytes, str, str]:
         """Genera la exportación en ``results/`` y devuelve (contenido, tipo, nombre)."""
-        fmt = query.get("format", ["json"])[0]
-        results = self.config.results_dir
-        ctype = "application/json; charset=utf-8"
+        fmt = body.get("format")
+        if not isinstance(fmt, str) or fmt not in EXPORT_FILES:
+            raise HttpError(HTTPStatus.BAD_REQUEST, "formato no soportado")
+        filename, ctype = EXPORT_FILES[fmt]
         with self.db() as conn:
-            if fmt == "json":
-                paths = [export_json(conn, results / "results.json")]
-            elif fmt == "csv":
-                paths = list(export_csv(conn, results / "results.csv"))
-                ctype = "text/csv; charset=utf-8"
-            elif fmt == "stix":
-                paths = [export_stix(conn, results / "results.stix.json")[0]]
-            elif fmt == "misp":
-                paths = [export_misp(conn, results / "results.misp.json")]
-            else:
-                raise HttpError(HTTPStatus.BAD_REQUEST, "formato no soportado")
-            for path in paths:
-                record_artifact(conn, path, f"export.{fmt}")
-        path = paths[1] if fmt == "csv" and query.get("table", [""])[0] == "iocs" else paths[0]
+            artifacts = export_artifacts(conn, fmt, self.config.results_dir / filename)
+        path = artifacts[-1 if body.get("table") == "iocs" else 0][0]
         return path.read_bytes(), ctype, path.name
 
     def report_html(self) -> bytes:
@@ -333,90 +395,148 @@ class WebApp(ResearchApi):
 
     # --- API POST ------------------------------------------------------------
 
-    def add_source(self, body: dict[str, Any]) -> dict[str, Any]:
-        """Añade una fuente (acción explícita del investigador)."""
-        url = str(body.get("url", ""))
-        try:
-            return {"added": add_source(self.config.sources, url)}
-        except ValueError as exc:
-            raise HttpError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+    def source_add(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Da de alta una fuente (acción explícita del investigador, sin conexión)."""
+        provider = _opt_str(body, "provider")
+        with self.db() as conn:
+            source_id = add_source(
+                conn,
+                "provider" if provider else "reference",
+                _opt_str(body, "locator") or "",
+                provider=provider,
+                name=_opt_str(body, "name"),
+                category=_opt_str(body, "category"),
+                reliability=_opt_str(body, "reliability") or "F",
+            )
+        return {"id": source_id}
 
-    def tor_check(self, body: dict[str, Any]) -> dict[str, Any]:
-        """Comprueba Tor; la IP de salida solo se devuelve si se pide."""
-        status = TorClient(self.config).check_tor()
-        return {
-            "is_tor": status.is_tor,
-            "error": status.error,
-            "ip": status.ip if body.get("show_ip") is True else None,
+    def source_update(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Modifica nombre, categoría, fiabilidad o estado."""
+        changes = {
+            k: _opt_str(body, k) for k in ("name", "category", "reliability", "status") if k in body
         }
+        with self.db() as conn:
+            update_source(conn, _source_id(body), **changes)
+        return {"updated": True}
+
+    def source_delete(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Elimina una fuente; sus páginas se conservan."""
+        with self.db() as conn:
+            remove_source(conn, _source_id(body))
+        return {"deleted": True}
+
+    def import_file(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Importa un documento enviado por el navegador en base64 (conserva los bytes)."""
+        try:
+            content = base64.b64decode(_opt_str(body, "content") or "", validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise HttpError(HTTPStatus.BAD_REQUEST, "contenido base64 inválido") from exc
+        with self.db() as conn:
+            result = import_document(
+                conn,
+                content,
+                _opt_str(body, "filename") or "",
+                _source_id(body),
+                url=_opt_str(body, "url"),
+            )
+        return asdict(result)
 
     def generate_report(self) -> dict[str, Any]:
         """Genera ``results/report.html``."""
-        source_count = len(load_sources(self.config.sources).valid)
+        path = self.config.results_dir / "report.html"
         with self.db() as conn:
-            path = write_report(conn, self.config.results_dir / "report.html", source_count)
-            entry = record_artifact(conn, path, "report")
+            entry = save_artifact(conn, "report", path.parent, lambda: [write_report(conn, path)])[
+                0
+            ]
         return {"path": str(path), "url": "/report", "sha256": entry["sha256"]}
 
-    def crawl_status(self) -> dict[str, Any]:
-        """Estado del crawl en segundo plano."""
+    def collect_status(self) -> dict[str, Any]:
+        """Estado de la recopilación en segundo plano."""
         with self._job_lock:
             data = asdict(self.job)
-        data["failed"] = [{"url": u, "reason": r} for u, r in self.job.failed]
+        data["failed"] = [{"name": n, "reason": r} for n, r in data["failed"]]
         return data
 
-    def start_crawl(self, body: dict[str, Any]) -> dict[str, Any]:
-        """Lanza un crawl en segundo plano sobre todas las fuentes o las indicadas."""
-        urls = body.get("urls") or []
-        if not isinstance(urls, list) or not all(isinstance(u, str) for u in urls):
-            raise HttpError(HTTPStatus.BAD_REQUEST, "urls debe ser una lista de cadenas")
-        if urls:
-            invalid = [u for u in urls if not is_valid_onion_url(u)]
-            if invalid:
-                raise HttpError(HTTPStatus.BAD_REQUEST, f"URL .onion no válida: {invalid[0][:200]}")
-            sources = list(dict.fromkeys(normalize_onion_url(u) for u in urls))
-        else:
-            sources = load_sources(self.config.sources).valid
-        if not sources:
-            raise HttpError(HTTPStatus.BAD_REQUEST, "no hay fuentes válidas que consultar")
-
+    def start_collect(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Consulta en segundo plano todas las fuentes activas o las indicadas."""
+        ids = body.get("source_ids") or []
+        if not isinstance(ids, list) or not all(type(i) is int for i in ids):
+            raise HttpError(HTTPStatus.BAD_REQUEST, "source_ids debe ser una lista de enteros")
+        if not self.config.providers:
+            raise HttpError(
+                HTTPStatus.CONFLICT,
+                "las consultas externas están desactivadas: arranca con --providers",
+            )
+        with self.db() as conn:
+            if ids:
+                sources = [get_source(conn, i) for i in dict.fromkeys(ids)]
+            else:
+                sources = list_sources(conn, "active")
+        total = sum(s["kind"] == "provider" for s in sources)
+        if not total:
+            raise HttpError(HTTPStatus.BAD_REQUEST, "no hay consultas activas")
         with self._job_lock:
             if self.job.state == "running":
-                raise HttpError(HTTPStatus.CONFLICT, "ya hay un crawl en curso")
-            self.job = CrawlJob(
-                state="running",
-                started_at=utc_now(),
-                total=min(len(sources), self.config.max_urls),
+                raise HttpError(HTTPStatus.CONFLICT, "ya hay una recopilación en curso")
+            self.job = CollectJob(
+                state="running", started_at=utc_now(), total=min(total, self.config.max_queries)
             )
-        threading.Thread(target=self._run_crawl, args=(sources,), daemon=True).start()
-        return self.crawl_status()
+        threading.Thread(target=self._run_collect, args=(ids,), daemon=True).start()
+        return self.collect_status()
 
-    def _run_crawl(self, sources: list[str]) -> None:
-        def progress(index: int, total: int, url: str) -> None:
+    def _run_collect(self, ids: list[int]) -> None:
+        def progress(index: int, total: int, name: str) -> None:
             with self._job_lock:
-                self.job.current, self.job.total, self.job.current_url = index, total, url
+                self.job.current, self.job.total, self.job.current_name = index, total, name
 
         try:
             with self.db() as conn:
-                client = TorClient(self.config)
-                summary = crawl(sources, client, conn, self.config.max_urls, progress)
+                summary = collect_all(conn, self.client, ids or None, progress)
+            stored: list[StoreResult] = summary.stored
             with self._job_lock:
-                self.job.stored = summary.stored
+                self.job.stored = [s.url for s in stored]
                 self.job.failed = summary.failed
-                self.job.skipped = len(summary.skipped)
-                self.job.new = len(summary.new)
-                self.job.changed = len(summary.changed)
-                self.job.alerts = summary.alerts
+                self.job.skipped = summary.skipped
+                self.job.new = sum(s.new for s in stored)
+                self.job.changed = sum(bool(s.changes) for s in stored)
+                self.job.alerts = sum(s.alerts for s in stored)
                 self.job.state = "done"
         except Exception as exc:  # el hilo nunca debe morir en silencio
-            log.exception("Error en el crawl")
+            log.exception("Error en la recopilación")
             with self._job_lock:
                 self.job.state = "error"
                 self.job.error = type(exc).__name__
         finally:
             with self._job_lock:
                 self.job.finished_at = utc_now()
-                self.job.current_url = None
+                self.job.current_name = None
+
+
+def _opt_str(body: dict[str, Any], name: str) -> str | None:
+    value = body.get(name)
+    if value is None or value == "":
+        return None
+    if not isinstance(value, str):
+        raise HttpError(HTTPStatus.BAD_REQUEST, f"{name} debe ser texto")
+    return value
+
+
+def _source_id(body: dict[str, Any]) -> int:
+    value = body.get("id")
+    if type(value) is not int:
+        raise HttpError(HTTPStatus.BAD_REQUEST, "id debe ser un entero")
+    return value
+
+
+class LocalServer(ThreadingHTTPServer):
+    """Servidor local que no resuelve nombres al arrancar."""
+
+    daemon_threads = True
+
+    def server_bind(self) -> None:
+        # HTTPServer.server_bind llama a getfqdn(), que hace una consulta DNS inversa.
+        TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
 
 class RequestHandler(BaseHTTPRequestHandler):
@@ -424,6 +544,7 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     server_version = f"tor-osint/{__version__}"
     sys_version = ""
+    timeout = 30  # un cliente que no termina de enviar no retiene el hilo para siempre
     app: WebApp  # se asigna en make_server
 
     # --- utilidades ----------------------------------------------------------
@@ -449,6 +570,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Permissions-Policy", "camera=(), geolocation=(), microphone=()")
         for key, value in (extra or {}).items():
             self.send_header(key, value)
         self.end_headers()
@@ -463,10 +585,30 @@ class RequestHandler(BaseHTTPRequestHandler):
         if self.headers.get("Host", "") not in self.app.allowed_hosts:
             raise HttpError(HTTPStatus.MISDIRECTED_REQUEST, "cabecera Host no permitida")
 
-    def _read_json(self) -> dict[str, Any]:
+    def _check_session(self) -> bool:
+        """Cookie de sesión válida y petición originada en la propia interfaz."""
+        if self.headers.get("Sec-Fetch-Site", "same-origin") not in ("same-origin", "none"):
+            raise HttpError(HTTPStatus.FORBIDDEN, "petición de otro origen")
+        try:
+            cookie = SimpleCookie(self.headers.get("Cookie", "")).get(self.app.cookie_name)
+        except CookieError:
+            return False
+        return cookie is not None and hmac.compare_digest(
+            cookie.value.encode(), self.app.session_id.encode()
+        )
+
+    def _login(self, query: dict[str, list[str]]) -> None:
+        if not self.app.valid_token(query.get("token", [""])[0]):
+            raise HttpError(HTTPStatus.FORBIDDEN, "clave de acceso incorrecta")
+        cookie = f"{self.app.cookie_name}={self.app.session_id}; Path=/; HttpOnly; SameSite=Strict"
+        self._send(
+            HTTPStatus.SEE_OTHER, b"", "text/plain", extra={"Location": "/", "Set-Cookie": cookie}
+        )
+
+    def _read_json(self, max_bytes: int = MAX_BODY_BYTES) -> dict[str, Any]:
         """Valida CSRF, Origin y Content-Type, y parsea el cuerpo JSON."""
         token = self.headers.get("X-CSRF-Token", "")
-        if not hmac.compare_digest(token, self.app.csrf_token):
+        if not hmac.compare_digest(token.encode(), self.app.csrf_token.encode()):
             raise HttpError(HTTPStatus.FORBIDDEN, "token CSRF inválido")
         origin = self.headers.get("Origin")
         if origin is not None:
@@ -496,14 +638,14 @@ class RequestHandler(BaseHTTPRequestHandler):
         if len(content_lengths) != 1 or not re.fullmatch(r"\d+", content_lengths[0].strip()):
             raise HttpError(HTTPStatus.BAD_REQUEST, "Content-Length inválido")
         length = int(content_lengths[0])
-        if length > MAX_BODY_BYTES:
+        if length > max_bytes:
             raise HttpError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "cuerpo demasiado grande")
         raw = self.rfile.read(length) if length > 0 else b"{}"
         if len(raw) != length and length > 0:
             raise HttpError(HTTPStatus.BAD_REQUEST, "cuerpo incompleto")
         try:
             data = json.loads(raw or b"{}")
-        except json.JSONDecodeError as exc:
+        except (ValueError, RecursionError) as exc:
             raise HttpError(HTTPStatus.BAD_REQUEST, "JSON inválido") from exc
         if not isinstance(data, dict):
             raise HttpError(HTTPStatus.BAD_REQUEST, "se espera un objeto JSON")
@@ -520,6 +662,8 @@ class RequestHandler(BaseHTTPRequestHandler):
         except sqlite3.Error:
             log.exception("Error de base de datos")
             self._json({"error": "error de base de datos"}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            self.close_connection = True
         except Exception:
             log.exception("Error inesperado")
             self._json({"error": "error interno"}, HTTPStatus.INTERNAL_SERVER_ERROR)
@@ -539,6 +683,17 @@ class RequestHandler(BaseHTTPRequestHandler):
         parts = urlsplit(self.path)
         path, query = parts.path, parse_qs(parts.query)
         app = self.app
+        if path == "/login":
+            self._login(query)
+            return
+        if not self._check_session():
+            if path == "/static/style.css":  # la necesita la página de aviso
+                self._send(HTTPStatus.OK, app.static_file("style.css"), STATIC_FILES[path][1])
+            elif path.startswith("/api/"):
+                raise HttpError(HTTPStatus.UNAUTHORIZED, "sesión no iniciada")
+            else:
+                self._send(HTTPStatus.UNAUTHORIZED, LOGIN_HTML.encode(), "text/html; charset=utf-8")
+            return
         if path in ("/", "/index.html"):
             self._send(HTTPStatus.OK, app.index_html(), "text/html; charset=utf-8")
         elif path in STATIC_FILES:
@@ -546,17 +701,11 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._send(HTTPStatus.OK, app.static_file(name), ctype)
         elif path == "/report":
             self._send(HTTPStatus.OK, app.report_html(), "text/html; charset=utf-8", REPORT_CSP)
-        elif path == "/api/export":
-            body, ctype, filename = app.export(query)
-            self._send(
-                HTTPStatus.OK,
-                body,
-                ctype,
-                extra={"Content-Disposition": f'attachment; filename="{filename}"'},
-            )
         elif match := _PAGE_RE.match(path):
             page_id = int(match.group(1))
             self._json(app.history(page_id) if match.group(2) else app.page(page_id))
+        elif match := _SOURCE_RE.match(path):
+            self._json(app.source_events(int(match.group(1))))
         elif path in GET_ROUTES:
             self._json(GET_ROUTES[path](app, query))
         else:
@@ -564,10 +713,17 @@ class RequestHandler(BaseHTTPRequestHandler):
 
     def _route_post(self) -> None:
         path = urlsplit(self.path).path
+        if not self._check_session():
+            raise HttpError(HTTPStatus.UNAUTHORIZED, "sesión no iniciada")
+        if path == "/api/export":
+            data, ctype, filename = self.app.export(self._read_json())
+            disposition = {"Content-Disposition": f'attachment; filename="{filename}"'}
+            self._send(HTTPStatus.OK, data, ctype, extra=disposition)
+            return
         if path not in POST_ROUTES:
             raise HttpError(HTTPStatus.NOT_FOUND, "ruta no encontrada")
-        body = self._read_json()
-        status = HTTPStatus.ACCEPTED if path == "/api/crawl" else HTTPStatus.OK
+        body = self._read_json(MAX_IMPORT_BODY_BYTES if path == "/api/import" else MAX_BODY_BYTES)
+        status = HTTPStatus.ACCEPTED if path == "/api/collect" else HTTPStatus.OK
         self._json(POST_ROUTES[path](self.app, body), status)
 
 
@@ -582,7 +738,9 @@ GET_ROUTES: dict[str, Any] = {
     "/api/related": lambda app, q: app.related(q),
     "/api/duplicates": lambda app, q: app.duplicates(),
     "/api/near-duplicates": lambda app, q: app.near_duplicates(q),
-    "/api/crawl": lambda app, q: app.crawl_status(),
+    "/api/collect": lambda app, q: app.collect_status(),
+    "/api/settings": lambda app, q: app.settings(),
+    "/api/timeline": lambda app, q: app.timeline(q),
     "/api/changes": lambda app, q: app.changes(q),
     "/api/diff": lambda app, q: app.diff(q),
     "/api/watchlist": lambda app, q: app.watchlist(),
@@ -593,9 +751,11 @@ GET_ROUTES: dict[str, Any] = {
     "/api/audit": lambda app, q: app.audit_log(q),
 }
 POST_ROUTES: dict[str, Any] = {
-    "/api/sources": lambda app, b: app.add_source(b),
-    "/api/tor-check": lambda app, b: app.tor_check(b),
-    "/api/crawl": lambda app, b: app.start_crawl(b),
+    "/api/sources": lambda app, b: app.source_add(b),
+    "/api/sources/update": lambda app, b: app.source_update(b),
+    "/api/sources/delete": lambda app, b: app.source_delete(b),
+    "/api/import": lambda app, b: app.import_file(b),
+    "/api/collect": lambda app, b: app.start_collect(b),
     "/api/report": lambda app, b: app.generate_report(),
     "/api/watch": lambda app, b: app.watch_add(b),
     "/api/watch/delete": lambda app, b: app.watch_delete(b),
@@ -618,7 +778,7 @@ def make_server(
     port: int = 8765,
     container: bool = False,
     public_port: int | None = None,
-) -> ThreadingHTTPServer:
+) -> LocalServer:
     """Crea el servidor (sin arrancarlo). ``port=0`` elige un puerto libre.
 
     Fuera de un contenedor solo se permite loopback. Con ``container=True`` (y la
@@ -637,11 +797,10 @@ def make_server(
         raise ValueError("por seguridad la interfaz web solo puede escuchar en loopback")
     app = WebApp(config)
     handler = type("BoundHandler", (RequestHandler,), {"app": app})
-    server_cls = ThreadingHTTPServer
+    server_cls = LocalServer
     if ":" in host:  # IPv6 (::1)
-        server_cls = type("Server6", (ThreadingHTTPServer,), {"address_family": socket.AF_INET6})
+        server_cls = type("Server6", (LocalServer,), {"address_family": socket.AF_INET6})
     server = server_cls((host.strip("[]"), port), handler)
-    server.daemon_threads = True
     ports = [server.server_address[1]]
     if public_port is not None:
         if not 1 <= public_port <= 65535:

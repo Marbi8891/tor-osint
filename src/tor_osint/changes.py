@@ -1,4 +1,4 @@
-"""Historial de páginas y detección de cambios entre crawls."""
+"""Historial de páginas y detección de cambios entre versiones y cronología de la investigación."""
 
 from __future__ import annotations
 
@@ -196,3 +196,50 @@ def recent_changes(conn: sqlite3.Connection, limit: int = 50) -> list[dict[str, 
             if len(changes) >= limit:
                 break
     return changes
+
+
+TIMELINE_KINDS = ("version", "alert", "note", "tag", "action")
+
+
+def timeline(
+    conn: sqlite3.Connection, limit: int = 200, kind: str | None = None
+) -> list[dict[str, Any]]:
+    """Cronología única: versiones nuevas o distintas, alertas, notas, etiquetas y acciones."""
+    if kind is not None and kind not in TIMELINE_KINDS:
+        raise ValueError(f"tipo de evento no válido ({', '.join(TIMELINE_KINDS)})")
+    rows = conn.execute(
+        """
+        WITH versions AS (
+            SELECT s.id, s.page_id, s.fetched_at, s.title, s.content_hash,
+                   LAG(s.content_hash) OVER (PARTITION BY s.page_id ORDER BY s.id) AS previous
+            FROM snapshots s
+        ), events AS (
+            SELECT fetched_at AS at, 'version' AS kind, page_id,
+                   CASE WHEN previous IS NULL THEN 'Primera versión: '
+                        ELSE 'Contenido modificado: ' END || COALESCE(title, '') AS summary
+            FROM versions WHERE previous IS NULL OR previous != content_hash
+            UNION ALL
+            SELECT a.created_at, 'alert', a.page_id,
+                   'Coincide la vigilancia ' || w.kind || ': ' || w.value
+            FROM alerts a JOIN watchlist w ON w.id = a.watch_id
+            UNION ALL
+            SELECT created_at, 'note',
+                   CASE WHEN target_type = 'page' THEN CAST(target AS INTEGER) END,
+                   'Nota en ' || target_type || ' ' || target || ': ' || substr(body, 1, 160)
+            FROM notes
+            UNION ALL
+            SELECT created_at, 'tag',
+                   CASE WHEN target_type = 'page' THEN CAST(target AS INTEGER) END,
+                   'Etiqueta ' || tag || ' en ' || target_type || ' ' || target
+            FROM tags
+            UNION ALL
+            SELECT at, 'action', NULL, action || ' ' || substr(details_json, 1, 300)
+            FROM audit_log
+            WHERE action NOT IN ('note.add', 'tag.add', 'provider.query')
+        )
+        SELECT at, kind, page_id, summary FROM events
+        WHERE ? IS NULL OR kind = ? ORDER BY at DESC LIMIT ?
+        """,
+        (kind, kind, limit),
+    ).fetchall()
+    return [dict(row) for row in rows]

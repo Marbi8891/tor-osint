@@ -1,49 +1,40 @@
-"""Pruebas de extremo a extremo de la CLI (sin red: el cliente Tor se sustituye)."""
+"""Pruebas de extremo a extremo de la CLI (sin red: el transporte se sustituye)."""
 
 import json
 
 import pytest
 
-from conftest import FakeResponse, FakeSession, make_onion
+from conftest import CRTSH, make_onion
 from tor_osint import cli
-from tor_osint.tor import TOR_CHECK_URL, TorClient
+from tor_osint.config import LEGACY_VARS
 
-A = f"http://{make_onion('cli-a')}.onion/"
-B = f"http://{make_onion('cli-b')}.onion/"
-LINKED = f"http://{make_onion('cli-linked')}.onion/"
-PAGE = f"""<title>Empresa ACME</title><p>Vulnerable a CVE-2024-1234 desde 8.8.8.8,
-contacto sec@example.com. <a href="{LINKED}">x</a></p>""".encode()
+PAGE = b"""<title>Empresa ACME</title><p>Vulnerable a CVE-2024-1234 desde 8.8.8.8,
+contacto sec@example.com. <a href="http://example.net/">x</a></p>"""
 
 
 @pytest.fixture
-def routes():
-    return {
-        A: FakeResponse(body=PAGE),
-        B: FakeResponse(body=PAGE),
-        TOR_CHECK_URL: FakeResponse(json_data={"IsTor": True, "IP": "203.0.113.7"}),
-    }
-
-
-@pytest.fixture
-def run(tmp_path, monkeypatch, routes, capsys):
-    """Ejecuta la CLI en un directorio temporal con una sesión HTTP falsa."""
+def run(tmp_path, monkeypatch, provider, capsys):
+    """Ejecuta la CLI en un directorio temporal con dos capturas de laboratorio."""
     monkeypatch.chdir(tmp_path)
-    (tmp_path / "data").mkdir()
-    (tmp_path / "data" / "sources.txt").write_text(f"# test\n{A}\n{B}\nhttp://bad.onion/\n")
-    for var in ("TOR_SOCKS", "TOR_TIMEOUT", "TOR_DELAY", "TOR_MAX_BYTES", "TOR_MAX_URLS"):
+    for name in ("a.html", "b.html"):
+        (tmp_path / name).write_bytes(PAGE)
+    for var in (*LEGACY_VARS, "TOR_OSINT_PROVIDERS", "TOR_OSINT_DELAY"):
         monkeypatch.delenv(var, raising=False)
-    original_init = TorClient.__init__
-
-    def fake_init(self, config, session=None, sleep=None, clock=None):
-        original_init(self, config, session=FakeSession(routes), sleep=lambda s: None)
-
-    monkeypatch.setattr(TorClient, "__init__", fake_init)
 
     def _run(*argv):
         code = cli.main(list(argv))
-        return code, capsys.readouterr().out
+        captured = capsys.readouterr()
+        return code, captured.out + captured.err
 
     return _run
+
+
+@pytest.fixture
+def seeded(run):
+    run("sources", "add", "reference", "Foro X", "--category", "foro", "--reliability", "B")
+    code, out = run("import", "a.html", "b.html", "--source", "1")
+    assert code == 0 and out.count("nueva") == 2
+    return run
 
 
 def test_help_lists_all_commands(capsys):
@@ -51,169 +42,165 @@ def test_help_lists_all_commands(capsys):
         cli.main(["--help"])
     assert exc.value.code == 0
     out = capsys.readouterr().out
-    for command in [
-        "tor-check",
-        "crawl",
-        "search",
-        "regex",
-        "iocs",
-        "related",
-        "duplicates",
-        "export",
-        "report",
-        "sources",
-    ]:
+    for command in cli.COMMANDS:
         assert command in out
 
 
-def test_tor_check_hides_ip_by_default(run):
-    code, out = run("tor-check")
-    assert code == 0 and "IsTor: True" in out and "203.0.113.7" not in out
-    code, out = run("tor-check", "--show-ip")
-    assert "203.0.113.7" in out
+@pytest.mark.parametrize("command", sorted(cli.COMMANDS))
+def test_every_command_has_help(command, capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main([command, "--help"])
+    assert exc.value.code == 0
 
 
-def test_full_workflow(run, tmp_path):
-    code, out = run("crawl")
-    assert code == 0 and "Guardadas: 2" in out
-
-    code, out = run("search", "acme")
-    assert "Resultados: 2" in out
-
-    code, out = run("regex", "CVE-202[0-9]-[0-9]+")
+def test_full_workflow(seeded, tmp_path):
+    run = seeded
+    assert "Resultados: 2" in run("search", "acme")[1]
+    _, out = run("regex", "CVE-202[0-9]-[0-9]+")
     assert "CVE-2024-1234" in out and "Páginas con coincidencias: 2" in out
-
-    code, out = run("iocs")
+    _, out = run("iocs")
     assert "cve" in out and "email" in out
+    assert "example.com" in run("iocs", "--type", "domain")[1]
+    _, out = run("iocs", "--match", "2024", "--min-pages", "2", "--source", "1")
+    assert "CVE-2024-1234" in out and "8.8.8.8" not in out
+    assert "listados: 0" in run("iocs", "--min-pages", "3")[1]
+    assert "Páginas relacionadas: 2" in run("related", "cve-2024-1234")[1]
+    assert "Páginas relacionadas: 2" in run("related", "8.8.8.8")[1]
+    assert "Coincidencias registradas: 2" in run("related", "8.8.8.8", "--history")[1]
+    assert "Grupos de contenido duplicado: 1" in run("duplicates")[1]
 
-    code, out = run("iocs", "--type", "domain")
-    assert "example.com" in out
-
-    code, out = run("related", "cve-2024-1234")
-    assert "Páginas relacionadas: 2" in out
-    code, out = run("related", "8.8.8.8")
-    assert "Páginas relacionadas: 2" in out
-
-    code, out = run("duplicates")
-    assert "Grupos de contenido duplicado: 1" in out
-
-    code, out = run("sources", "--discovered")
-    assert LINKED in out and A not in out
-
-    code, out = run("export", "--format", "json")
+    run("export", "--format", "json")
     data = json.loads((tmp_path / "results" / "results.json").read_text(encoding="utf-8"))
     assert len(data["pages"]) == 2
-
-    code, out = run("export", "--format", "csv")
-    assert (tmp_path / "results" / "results.csv").exists()
+    run("export", "--format", "csv")
     assert (tmp_path / "results" / "results_iocs.csv").exists()
-
-    code, out = run("report", "--output", "results/custom.html")
+    code, _ = run("report", "--output", "results/custom.html")
     html = (tmp_path / "results" / "custom.html").read_text(encoding="utf-8")
-    assert code == 0 and "<td>2</td>" in html  # 2 fuentes válidas configuradas
+    assert code == 0 and "Foro X" in html and "normalmente fiable" in html
 
 
-def test_crawl_explicit_url_only(run, routes):
-    code, out = run("crawl", "--url", A)
-    assert code == 0 and "Guardadas: 1" in out
-
-
-def test_crawl_invalid_url_rejected(run):
-    code, out = run("crawl", "--url", "http://example.com/")
-    assert code == 2 and "no válida" in out
-
-
-def test_sources_validation(run):
+def test_sources_commands(run, tmp_path):
+    code, out = run("sources", "add", "crtsh", "Example.com")
+    assert code == 0 and "Fuente 1" in out
+    assert run("sources", "add", "crtsh", "example.com")[0] == 2  # duplicada
+    assert run("sources", "add", "crtsh", f"{make_onion('c')}.onion")[0] == 2
+    assert run("sources", "edit", "1", "--status", "paused", "--name", "CT")[0] == 0
     _, out = run("sources")
-    assert "Válidas: 2 · Rechazadas: 1" in out
+    assert "paused" in out and "CT" in out
+    assert "Fuentes: 0" in run("sources", "list", "--status", "active")[1]
+    (tmp_path / "old.txt").write_text(f"http://{make_onion('d')}.onion/\nhttp://x/\n")
+    _, out = run("sources", "import-list", "old.txt")
+    assert "Referencias añadidas: 1" in out and "línea 2" in out
+    assert run("sources", "rm", "1")[0] == 0
+    assert "Eventos: 3" in run("sources", "history", "1")[1]
 
 
-def test_invalid_config_returns_error(run, monkeypatch):
-    monkeypatch.setenv("TOR_DELAY", "0")
-    code, _ = run("iocs")
-    assert code == 2
+def test_query_requires_enabling_the_provider(run, provider):
+    code, out = run("query", "crtsh", "example.com")
+    assert code == 2 and "desactivadas" in out
+    assert provider["calls"] == []
+    assert "Fuentes: 0" in run("sources")[1]
+    assert "provider.rejected" in run("audit")[1]
+
+    code, out = run("--providers", "crtsh", "query", "crtsh", "example.com")
+    assert code == 0 and "nueva" in out and len(provider["calls"]) == 1
+    provider["data"]["crt.sh"] = [*CRTSH, {**CRTSH[0], "name_value": "x.example.com"}]
+    code, out = run("--providers", "crtsh", "collect")
+    assert code == 0 and "cambios: contenido" in out
+    assert "HABILITADO" in run("--providers", "crtsh", "providers")[1]
+    assert run("--providers", "shodan", "providers")[0] == 2
 
 
-def test_invalid_regex_returns_error(run):
-    code, _ = run("regex", "(")
-    assert code == 2
+def test_collect_reports_failures(run, provider):
+    assert "No hay fuentes" in run("collect")[1]
+    run("sources", "add", "crtsh", "example.com")
+    code, out = run("collect")
+    assert code == 1 and "desactivadas" in out and provider["calls"] == []
 
 
-def test_sources_add(run):
-    new = f"http://{make_onion('cli-new')}.onion/"
-    code, out = run("sources", "--add", new)
-    assert code == 0 and new in out
-    code, _ = run("sources", "--add", new)  # duplicada
-    assert code == 2
-    code, _ = run("sources", "--add", "http://example.com/")
-    assert code == 2
-    _, out = run("sources")
-    assert "Válidas: 3" in out
+def test_import_errors(run, tmp_path):
+    assert run("import", "a.html", "--source", "1")[0] == 2  # fuente inexistente
+    run("sources", "add", "reference", "x")
+    code, out = run("import", "no-existe.html", "a.html", "--source", "1")
+    assert code == 1 and "no-existe.html" in out and "nueva" in out
+    assert run("import", "a.html", "b.html", "--source", "1", "--url", "http://x/")[0] == 2
 
 
-def test_case_management_commands(run, routes, tmp_path):
+def test_invalid_input_returns_error(run, monkeypatch):
+    assert run("regex", "(")[0] == 2
+    monkeypatch.setenv("TOR_OSINT_DELAY", "0")
+    assert run("iocs")[0] == 2
+
+
+def test_case_management_commands(run, tmp_path):
+    run("sources", "add", "reference", "Foro X")
     code, out = run("watch", "add", "term", "acme", "--label", "empresa")
     assert code == 0 and "Vigilancia 1" in out
-    code, out = run("crawl", "--save-raw")
-    assert "Nuevas: 2" in out and "alerta(s) nuevas" in out
-    assert len(list((tmp_path / "data" / "raw").iterdir())) == 1  # mismo HTML: un fichero
+    url = ("--source", "1", "--url", "http://lab.example/")
+    _, out = run("import", "a.html", *url, "--save-raw")
+    assert "alerta(s) nuevas" in out
+    assert len(list((tmp_path / "data" / "raw").iterdir())) == 1
+    assert "sin cambios" in run("import", "a.html", *url)[1]
+    (tmp_path / "a.html").write_bytes(PAGE.replace(b"ACME", b"ACME actualizada"))
+    _, out = run("import", "a.html", *url)
+    assert "cambios: título" in out
 
-    routes[A] = FakeResponse(body=PAGE.replace(b"ACME", b"ACME actualizada"))
-    code, out = run("crawl")
-    assert "Con cambios: 1" in out and "(cambios: título, contenido)" in out
+    assert "Páginas con cambios en su última versión: 1" in run("changes")[1]
+    assert run("history", "1")[1].count("snapshot") >= 3
+    assert "+ actualizada" in run("diff", "1")[1]
+    assert run("diff", "1", "--from", "1")[0] == 2
+    assert "Contenido modificado" in run("timeline", "--kind", "version")[1]
 
-    _, out = run("changes")
-    assert "Páginas con cambios en su último crawl: 1" in out
-    _, out = run("history", "1")
-    assert out.count("snapshot") >= 2
-    _, out = run("diff", "1")
-    assert "+ actualizada" in out
-    code, _ = run("diff", "1", "--from", "1")
-    assert code == 2
+    assert "Alertas pendientes: 2" in run("alerts")[1]
+    assert "revisadas: 2" in run("alerts", "--ack")[1]
+    assert "0 pendiente(s) / 2 total" in run("watch", "list")[1]
+    assert run("watch", "rm", "1")[0] == 0
+    assert "Vigilancias: 0" in run("watch", "list")[1]
+    assert "Alertas (todas): 2" in run("alerts", "--all")[1]  # el historial se conserva
 
-    _, out = run("alerts")
-    assert "Alertas pendientes: 3" in out
-    _, out = run("alerts", "--ack")
-    assert "revisadas: 3" in out
-    _, out = run("watch", "list")
-    assert "0 pendiente(s) / 3 total" in out
-
-    _, out = run("search", "acm")
-    assert "[ACME]" in out
-    _, out = run("search", "--substring", "acme")
-    assert "Resultados: 2" in out
-    _, out = run("duplicates", "--near")
-    assert "Grupos de casi duplicados:" in out  # textos de prueba demasiado cortos para SimHash
+    assert "[ACME]" in run("search", "acm")[1]
+    assert "Resultados: 1" in run("search", "--substring", "acme")[1]
+    assert "Grupos de casi duplicados:" in run("duplicates", "--near")[1]
 
     assert run("note", "add", "page", "1", "Revisar")[0] == 0
-    _, out = run("note", "list", "page", "1")
-    assert "Revisar" in out
+    assert "Revisar" in run("note", "list", "page", "1")[1]
     assert run("note", "list", "page")[0] == 2
     assert run("tag", "add", "ioc", "cve-2024-1234", "prioridad")[0] == 0
-    _, out = run("tag", "list", "prioridad")
-    assert "CVE-2024-1234" in out
-    _, out = run("tag", "show", "ioc", "CVE-2024-1234")
-    assert "prioridad" in out
+    assert "CVE-2024-1234" in run("tag", "list", "prioridad")[1]
+    assert "prioridad" in run("tag", "show", "ioc", "CVE-2024-1234")[1]
+    assert "CVE-2024-1234" in run("iocs", "--tag", "prioridad")[1]
 
     _, out = run("audit")
-    for action in ("crawl", "watch.add", "alerts.ack", "note.add", "tag.add"):
+    for action in ("source.run", "watch.add", "alerts.ack", "note.add", "tag.add"):
         assert action in out
 
 
-def test_exports_manifest_and_verify(run, tmp_path):
-    run("crawl")
+def test_exports_manifest_verify_and_anchor(seeded, tmp_path):
+    run = seeded
     for fmt in ("json", "csv", "stix", "misp"):
         code, out = run("export", "--format", fmt)
         assert code == 0 and "sha256=" in out
-    code, out = run("report")
-    assert code == 0
+    run("report")
     results = tmp_path / "results"
-    assert (results / "results.stix.json").exists() and (results / "results.misp.json").exists()
     code, out = run("verify")
-    assert code == 0 and "VERIFICACIÓN CORRECTA: 6 ok" in out
+    assert code == 0 and "VERIFICACIÓN CORRECTA: 6 ok" in out and "Sin --anchor" in out
+    head = run("anchor")[1].splitlines()[0]
+    code, out = run("verify", "--anchor", head)
+    assert code == 0 and "ancla reconocida" in out
+    code, out = run("verify", "--anchor", "a" * 64)
+    assert code == 1 and "NO coincide" in out
 
     (results / "report.html").write_text("manipulado", encoding="utf-8")
     code, out = run("verify")
     assert code == 1 and "[MODIFICADO] report.html" in out
     _, out = run("audit")
     assert "artifact.export.stix" in out and "verify" in out
+
+
+def test_database_backup_and_check(seeded, tmp_path):
+    run = seeded
+    assert "íntegra" in run("db", "check")[1]
+    assert run("db", "backup", "copias/r.db")[0] == 0
+    assert run("db", "backup", "copias/r.db")[0] == 2  # nunca sobrescribe
+    code, out = run("--db", "copias/r.db", "search", "acme")
+    assert code == 0 and "Resultados: 2" in out

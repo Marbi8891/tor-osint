@@ -1,17 +1,20 @@
 """STIX 2.1 (validado con la librería oficial de OASIS), MISP y cadena de custodia."""
 
 import json
+import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from tor_osint.custody import record_artifact, sha256_file, verify_manifest
+from tor_osint.custody import anchor, record_artifact, sha256_file, verify_manifest
 from tor_osint.database import PageRecord, audit_entries, connect, store_page
 from tor_osint.dedup import content_hash
 from tor_osint.interop import (
     STIX_UNSUPPORTED,
     build_misp_event,
     build_stix_bundle,
+    export_artifacts,
     export_stix,
     stix_timestamp,
 )
@@ -51,7 +54,7 @@ def test_stix_bundle_is_valid_per_oasis_library(seeded):
     types = [o.type for o in parsed.objects]
     assert types[0] == "identity" and types[-1] == "report"
     assert {"indicator", "vulnerability", "attack-pattern"} <= set(types)
-    assert skipped == 3  # btc, eth y pgp no tienen objeto núcleo en STIX 2.1
+    assert skipped == 4  # btc, eth, pgp y la táctica TA0001 no tienen objeto núcleo
     for obj in bundle["objects"]:
         if obj["type"] == "indicator":
             assert run_validator(obj["pattern"]) == [], obj["pattern"]
@@ -74,7 +77,7 @@ def test_stix_patterns_by_type(seeded):
     }
     attack = {o["name"]: o for o in bundle["objects"] if o["type"] == "attack-pattern"}
     assert attack["T1059.001"]["external_references"][0]["url"].endswith("techniques/T1059/001")
-    assert attack["TA0001"]["external_references"][0]["url"].endswith("tactics/TA0001")
+    assert "TA0001" not in attack
 
 
 def test_stix_escapes_quotes_in_patterns(conn):
@@ -214,3 +217,153 @@ def test_concurrent_artifact_records_are_not_lost(tmp_path):
     assert len(manifest["entries"]) == 16
     assert len({entry["file"] for entry in manifest["entries"]}) == 16
     assert verify_manifest(tmp_path).passed
+
+
+# --- regresiones de la 1.0 -----------------------------------------------------------------
+
+
+def _evidence(conn, tmp_path, *names):
+    for name in names:
+        (tmp_path / name).write_text(name, encoding="utf-8")
+        record_artifact(conn, tmp_path / name, "test")
+
+
+def _edit_manifest(tmp_path, change):
+    path = tmp_path / "manifest.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    change(data["entries"])
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda entries: entries.pop(0),
+        lambda entries: entries.pop(1),
+        lambda entries: entries.reverse(),
+        lambda entries: entries[1].update(actor="otro"),
+        lambda entries: entries[1].pop("chain"),
+    ],
+    ids=["borrar-primera", "borrar-media", "reordenar", "editar", "quitar-cadena"],
+)
+def test_tampered_manifest_breaks_the_chain(conn, tmp_path, change):
+    _evidence(conn, tmp_path, "a.txt", "b.txt", "c.txt")
+    assert verify_manifest(tmp_path).passed
+    _edit_manifest(tmp_path, change)
+    result = verify_manifest(tmp_path)
+    assert result.chain_broken_at and not result.passed
+    with pytest.raises(ValueError, match="cadena"):
+        _evidence(conn, tmp_path, "d.txt")  # no se añade nada sobre una cadena rota
+
+
+def test_external_anchor_detects_a_rebuilt_manifest(conn, tmp_path):
+    _evidence(conn, tmp_path, "a.txt", "b.txt")
+    head, count = anchor(tmp_path)
+    assert count == 2
+    _evidence(conn, tmp_path, "c.txt")
+    assert verify_manifest(tmp_path, head).passed  # un ancla antigua sigue valiendo
+
+    (tmp_path / "manifest.json").unlink()  # rehacer todo desde cero
+    _evidence(conn, tmp_path, "a.txt", "c.txt")
+    assert verify_manifest(tmp_path).passed  # límite documentado: sin ancla no se detecta
+    result = verify_manifest(tmp_path, head)
+    assert result.anchor_ok is False and not result.passed
+    with pytest.raises(ValueError):
+        verify_manifest(tmp_path, "no-es-hash")
+
+
+def test_truncated_tail_is_detected_by_the_anchor(conn, tmp_path):
+    _evidence(conn, tmp_path, "a.txt", "b.txt")
+    head, _ = anchor(tmp_path)
+    _edit_manifest(tmp_path, lambda entries: entries.pop())
+    assert not verify_manifest(tmp_path, head).passed
+    assert verify_manifest(tmp_path).unregistered == ["b.txt"]
+
+
+def test_manifest_from_older_version_is_continued(conn, tmp_path):
+    (tmp_path / "old.txt").write_text("x", encoding="utf-8")
+    entry = {"file": "old.txt", "kind": "report", "sha256": sha256_file(tmp_path / "old.txt")}
+    (tmp_path / "manifest.json").write_text(json.dumps({"entries": [entry]}), encoding="utf-8")
+    assert verify_manifest(tmp_path).passed
+    _evidence(conn, tmp_path, "new.txt")
+    assert verify_manifest(tmp_path).passed
+    _edit_manifest(tmp_path, lambda entries: entries[0].update(kind="otro"))
+    assert not verify_manifest(tmp_path).passed  # las entradas antiguas quedan protegidas
+
+
+def test_export_replaces_symlink_instead_of_following_it(seeded, tmp_path):
+    victim = tmp_path / "victima.txt"
+    victim.write_text("no tocar", encoding="utf-8")
+    results = tmp_path / "results"
+    results.mkdir()
+    try:
+        (results / "results.json").symlink_to(victim)
+    except (OSError, NotImplementedError):
+        pytest.skip("el entorno no permite crear enlaces simbólicos")
+    export_artifacts(seeded, "json", results / "results.json")
+    assert victim.read_text(encoding="utf-8") == "no tocar"
+    assert verify_manifest(results).passed
+
+
+def test_concurrent_exports_match_the_manifest(tmp_path):
+    database = tmp_path / "r.db"
+    connect(database).close()
+
+    def run(index):
+        conn = connect(database)
+        try:
+            store_page(conn, PageRecord(f"http://{index}/", "s", 200, "t", "x", "h"))
+            export_artifacts(conn, "json", tmp_path / "out" / "results.json")
+        finally:
+            conn.close()
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        list(pool.map(run, range(12)))
+    result = verify_manifest(tmp_path / "out")
+    assert result.passed and result.entries == 12
+
+
+def test_manifest_lock_works_between_processes(tmp_path):
+    code = (
+        "import sys; from pathlib import Path\n"
+        "from tor_osint.custody import record_artifact\n"
+        "from tor_osint.database import connect\n"
+        "base = Path(sys.argv[1]); conn = connect(base / f'{sys.argv[2]}.db')\n"
+        "for i in range(10):\n"
+        "    f = base / 'out' / f'{sys.argv[2]}-{i}.txt'; f.parent.mkdir(exist_ok=True)\n"
+        "    f.write_text('x'); record_artifact(conn, f, 'test')\n"
+    )
+    procs = [
+        subprocess.Popen([sys.executable, "-c", code, str(tmp_path), str(n)]) for n in range(3)
+    ]
+    assert [p.wait(60) for p in procs] == [0, 0, 0]
+    result = verify_manifest(tmp_path / "out")
+    assert result.passed and result.entries == 30
+
+
+def test_stix_ids_are_stable_and_report_is_new(seeded):
+    first, second = build_stix_bundle(seeded)[0], build_stix_bundle(seeded)[0]
+    assert first["objects"][:-1] == second["objects"][:-1]
+    assert first["objects"][-1]["id"] != second["objects"][-1]["id"]
+
+
+def test_stix_bundle_passes_official_validator(seeded):
+    """stix2-validator (OASIS): esquemas JSON y requisitos MUST de STIX 2.1, sin conexión."""
+    validator = pytest.importorskip("stix2validator")
+    bundle, _ = build_stix_bundle(seeded)
+    options = validator.ValidationOptions(version="2.1")
+    result = validator.validate_string(json.dumps(bundle), options)
+    assert result.is_valid, [str(error) for error in result.errors or []]
+
+
+def test_misp_event_is_accepted_by_pymisp(seeded):
+    """pymisp valida tipo, categoría y combinación contra describeTypes de MISP."""
+    pymisp = pytest.importorskip("pymisp")
+    event = pymisp.MISPEvent()
+    source = build_misp_event(seeded)
+    event.load(json.loads(json.dumps(source)))
+    expected = {(a["type"], a["value"], a["category"]) for a in source["Event"]["Attribute"]}
+    assert {(a.type, a.value, a.category) for a in event.attributes} == expected
+    allowed = event.describe_types["category_type_mappings"]
+    for attribute in event.attributes:
+        assert attribute.type in allowed[attribute.category], attribute.type

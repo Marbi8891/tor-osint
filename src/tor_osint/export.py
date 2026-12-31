@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
 import sqlite3
 from pathlib import Path
 
 from . import __version__
 from .database import utc_now
+from .fsutil import write_atomic
 
 PAGE_COLUMNS = (
     "id",
@@ -50,15 +52,13 @@ def _iocs(conn: sqlite3.Connection) -> list[dict[str, object]]:
 
 def export_json(conn: sqlite3.Connection, output: Path) -> Path:
     """Escribe un único JSON con metadatos, páginas e IOCs."""
-    output.parent.mkdir(parents=True, exist_ok=True)
     data = {
         "generator": f"tor-osint {__version__}",
         "generated_at": utc_now(),
         "pages": _pages(conn),
         "iocs": _iocs(conn),
     }
-    output.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    return output
+    return write_atomic(output, json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def csv_safe(value: object) -> object:
@@ -68,23 +68,21 @@ def csv_safe(value: object) -> object:
     return value
 
 
+def _csv(columns: tuple[str, ...], rows: list[dict[str, object]]) -> str:
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer)
+    writer.writerow(columns)
+    writer.writerows([csv_safe(row[c]) for c in columns] for row in rows)
+    return buffer.getvalue()
+
+
 def export_csv(conn: sqlite3.Connection, output: Path) -> tuple[Path, Path]:
     """Escribe ``output`` (páginas) y ``<output>_iocs.csv`` (IOCs). Devuelve ambas rutas."""
-    output.parent.mkdir(parents=True, exist_ok=True)
     iocs_output = output.with_name(f"{output.stem}_iocs{output.suffix or '.csv'}")
-
-    with output.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.writer(fh)
-        writer.writerow(PAGE_COLUMNS)
-        for page in _pages(conn):
-            page["links"] = json.dumps(page["links"], ensure_ascii=False)
-            page["iocs"] = json.dumps(page["iocs"], ensure_ascii=False)
-            writer.writerow([csv_safe(page[c]) for c in PAGE_COLUMNS])
-
-    with iocs_output.open("w", newline="", encoding="utf-8") as fh:
-        writer = csv.writer(fh)
-        writer.writerow(IOC_COLUMNS)
-        for ioc in _iocs(conn):
-            writer.writerow([csv_safe(ioc[c]) for c in IOC_COLUMNS])
-
+    pages = _pages(conn)
+    for page in pages:
+        page["links"] = json.dumps(page["links"], ensure_ascii=False)
+        page["iocs"] = json.dumps(page["iocs"], ensure_ascii=False)
+    write_atomic(output, _csv(PAGE_COLUMNS, pages))
+    write_atomic(iocs_output, _csv(IOC_COLUMNS, _iocs(conn)))
     return output, iocs_output

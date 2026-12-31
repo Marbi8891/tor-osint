@@ -1,3 +1,3 @@
-"""tor-osint: plataforma local de investigación OSINT sobre fuentes .onion explícitas."""
+"""tor-osint: plataforma local de investigación OSINT pasiva."""
 
-__version__ = "0.5.0"
+__version__ = "1.0.0rc1"

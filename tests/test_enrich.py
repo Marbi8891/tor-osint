@@ -99,5 +99,5 @@ def test_import_rejects_invalid_files(conn, tmp_path, content):
 def test_report_shows_cvss(conn, nvd_file):
     seed(conn)
     import_nvd(conn, nvd_file)
-    html = build_report(conn, source_count=1)
+    html = build_report(conn)
     assert "CVSS (NVD)" in html and "10.0 CRITICAL" in html and "sev-CRITICAL" in html

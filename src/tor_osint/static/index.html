@@ -11,22 +11,24 @@
 <script type="module" src="/static/app.js"></script>
 </head>
 <body>
+<a class="skip-link" href="#view" id="skip-link">Saltar al contenido</a>
 <header class="topbar">
   <a class="brand" href="#/panel" aria-label="tor-osint, ir al panel">
     <svg viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="13"/><circle cx="16" cy="16" r="7"/><circle cx="16" cy="16" r="2" class="dot"/></svg>
     <span>tor-osint</span>
   </a>
   <div class="status">
-    <span id="tor-pill" class="pill" title="Estado de Tor (pulsa Comprobar Tor)">Tor: sin comprobar</span>
+    <a id="net-pill" class="pill" href="#/settings">Red: …</a>
     <a id="alert-pill" class="pill bad" href="#/watch" hidden></a>
-    <span id="crawl-pill" class="pill" hidden></span>
+    <span id="collect-pill" class="pill" hidden></span>
   </div>
 </header>
 
 <nav class="tabs" aria-label="Secciones">
   <a href="#/panel" data-route="panel">Panel</a>
-  <a href="#/sources" data-route="sources">Fuentes y crawl</a>
+  <a href="#/sources" data-route="sources">Fuentes</a>
   <a href="#/changes" data-route="changes">Cambios</a>
+  <a href="#/timeline" data-route="timeline">Cronología</a>
   <a href="#/pages" data-route="pages">Páginas</a>
   <a href="#/search" data-route="search">Buscar</a>
   <a href="#/iocs" data-route="iocs">IOCs</a>
@@ -34,9 +36,10 @@
   <a href="#/watch" data-route="watch">Watchlist</a>
   <a href="#/duplicates" data-route="duplicates">Duplicados</a>
   <a href="#/export" data-route="export">Exportar e informe</a>
+  <a href="#/settings" data-route="settings">Configuración</a>
 </nav>
 
-<main id="view" tabindex="-1" aria-live="polite">
+<main id="view" tabindex="-1">
   <noscript><p class="notice">La interfaz necesita JavaScript (solo el propio de la aplicación; el contenido remoto nunca se ejecuta).</p></noscript>
 </main>
 
