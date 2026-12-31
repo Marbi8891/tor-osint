@@ -1,0 +1,21 @@
+# Consultas programadas de tor-osint como servicio de USUARIO (sin root).
+# Instalación: ver contrib/README.md
+[Unit]
+Description=tor-osint: consulta de las fuentes de proveedor activas
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Directorio con data/ y results/ (ajústalo).
+WorkingDirectory=%h/tor-osint
+# Únicos proveedores que este servicio puede consultar.
+Environment=TOR_OSINT_PROVIDERS=crtsh,rdap
+ExecStart=%h/tor-osint/.venv/bin/tor-osint collect
+# Endurecimiento: sin privilegios nuevos, sistema de ficheros de solo lectura salvo data/ y results/.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=%h/tor-osint/data %h/tor-osint/results
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077

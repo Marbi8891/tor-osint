@@ -1,0 +1,10 @@
+[Unit]
+Description=tor-osint: consulta diaria (con margen aleatorio)
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

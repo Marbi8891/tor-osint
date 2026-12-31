@@ -1,4 +1,7 @@
-# Auditoría técnica y plan de hardening — v0.6.0
+# Auditoría técnica y plan de hardening — v0.6.0 (histórico)
+
+> Documento histórico. La 0.6.0 no se publicó; sus cambios forman parte de la 1.0. Estado actual en
+> [SECURITY_AUDIT_1.0.0.md](SECURITY_AUDIT_1.0.0.md).
 
 **Fecha:** 2026-12-03  
 **Rama base:** `main`  

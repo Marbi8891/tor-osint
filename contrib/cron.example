@@ -1,3 +1,3 @@
-# Alternativa con cron (crontab -e). Crawl cada 6 horas con un retraso aleatorio de hasta 30 min.
-# Ajusta la ruta del proyecto y del entorno virtual.
-0 */6 * * * sleep $((RANDOM \% 1800)); cd "$HOME/tor-osint" && .venv/bin/tor-osint crawl >> results/cron.log 2>&1
+# Alternativa con cron (crontab -e). Consulta diaria a las 06:17.
+# Ajusta la ruta del proyecto y los proveedores habilitados.
+17 6 * * * cd "$HOME/tor-osint" && TOR_OSINT_PROVIDERS=crtsh,rdap .venv/bin/tor-osint collect >> data/collect.log 2>&1
