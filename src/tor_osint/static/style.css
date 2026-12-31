@@ -147,7 +147,7 @@ a.card:hover { border-color: var(--accent); }
 }
 
 .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr)); gap: 16px; }
-.panel, .lead, .notice, .error, #toast { overflow-wrap: anywhere; }
+h1, .panel, .lead, .notice, .error, #toast { overflow-wrap: anywhere; }
 
 /* ---- tablas ---- */
 
@@ -402,3 +402,4 @@ select.compact { flex: none; width: auto; padding: 4px 8px; font-size: 13px; }
 .skip-link:focus { left: 16px; top: 8px; z-index: 10; padding: 8px 12px; background: var(--accent); color: var(--accent-text); border-radius: 8px; }
 textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+.table-wrap:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

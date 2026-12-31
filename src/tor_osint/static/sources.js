@@ -1,6 +1,6 @@
 /* Gestión de fuentes: alta, edición, baja, historial, importación y consultas. */
 
-import { api, code, fmtDate, go, h, link, post, rerender, table, toast } from "./core.js";
+import { api, code, field, fmtDate, go, h, link, post, rerender, table, toast } from "./core.js";
 import { collectPanel, startCollect } from "./status.js";
 
 const STATUS = { active: "activa", paused: "pausada", retired: "retirada" };
@@ -12,10 +12,6 @@ const ACTIONS = {
   "source.add": "Alta", "source.update": "Modificación", "source.remove": "Eliminación", "source.run": "Recopilación",
 };
 const MAX_IMPORT = 10 * 1024 * 1024;
-
-function field(label, control) {
-  return h("label", { class: "field" }, h("span", {}, label), control);
-}
 
 function options(map, current) {
   return Object.entries(map).map(([v, t]) => h("option", { value: v, selected: v === current }, t));
@@ -42,7 +38,7 @@ function addForm(providers) {
   type.addEventListener("change", sync);
   sync();
   const form = h("form", { class: "fields" }, field("Tipo", type),
-    h("label", { class: "field" }, locatorLabel, locator), field("Nombre", name),
+    field(locatorLabel, locator), field("Nombre", name),
     field("Categoría", category), field("Fiabilidad", reliability),
     h("div", { class: "field-actions" }, h("button", { type: "submit" }, "Añadir fuente")));
   form.addEventListener("submit", async (ev) => {

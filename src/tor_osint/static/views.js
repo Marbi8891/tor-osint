@@ -2,7 +2,7 @@
  * duplicados y exportación. */
 
 import {
-  IOC_LABELS, IOC_TYPES, PAGE_SIZE, annotationsPanel, api, code, download, fmtDate, go, h, highlighted,
+  IOC_LABELS, IOC_TYPES, PAGE_SIZE, annotationsPanel, api, code, download, field, fmtDate, go, h, highlighted,
   link, post, qs, severityBadge, statusCell, table, toast,
 } from "./core.js";
 import { setAlertCount, setNetwork } from "./status.js";
@@ -56,10 +56,10 @@ export async function renderPanel() {
             h("td", { class: "num" }, String(t.total)))),
           "Sin IOCs: importa un documento para empezar.")),
       h("section", {},
-        h("h2", {}, "Códigos HTTP"),
+        h("h2", {}, "Origen de las páginas"),
         table(
-          ["Código", { label: "Páginas", num: true }],
-          s.status_counts.map((c) => h("tr", {}, h("td", {}, statusCell(c.status)), h("td", { class: "num" }, String(c.pages)))),
+          ["Código HTTP", { label: "Páginas", num: true }],
+          s.status_counts.map((c) => h("tr", {}, h("td", {}, c.status === null ? "importado" : statusCell(c.status)), h("td", { class: "num" }, String(c.pages)))),
           "Sin páginas todavía."))),
   ];
 }
@@ -216,8 +216,8 @@ export async function renderIocs(route) {
   };
   const fieldLabels = { match: "Contiene", min_pages: "Mín. páginas", since: "Visto desde", until: "Aparecido hasta", tag: "Etiqueta" };
   const filterForm = h("form", { class: "fields" },
-    h("label", { class: "field" }, h("span", {}, "Tipo"), select),
-    Object.entries(inputs).map(([k, el]) => h("label", { class: "field" }, h("span", {}, fieldLabels[k]), el)),
+    field("Tipo", select),
+    Object.entries(inputs).map(([k, el]) => field(fieldLabels[k], el)),
     h("div", { class: "field-actions" }, h("button", { type: "submit" }, "Filtrar"),
       h("button", { type: "button", class: "secondary", onclick: () => go("/iocs") }, "Limpiar")));
   filterForm.addEventListener("submit", (ev) => {
@@ -384,7 +384,7 @@ export async function renderExport() {
     h("div", { class: "panel" },
       h("h2", { class: "flush" }, "Verificar evidencias"),
       h("p", {}, "Recalcula el SHA-256 de cada fichero y la cadena del manifiesto. Con un ancla guardada fuera se detecta también un manifiesto rehecho."),
-      h("label", { class: "field" }, h("span", {}, "Ancla externa"), anchorInput),
+      field("Ancla externa", anchorInput),
       h("div", { class: "row" },
         h("button", { type: "button", class: "secondary", onclick: verify }, "Verificar integridad"),
         link("/audit", "Ver registro de auditoría")),

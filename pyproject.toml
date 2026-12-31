@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=77"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling>=1.27"]  # sdist y wheel reproducibles con SOURCE_DATE_EPOCH
+build-backend = "hatchling.build"
 
 [project]
 name = "tor-osint"
@@ -45,11 +45,11 @@ Changelog = "https://github.com/Marbi8891/tor-osint/blob/main/CHANGELOG.md"
 [project.scripts]
 tor-osint = "tor_osint.cli:run"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.hatch.build.targets.wheel]
+packages = ["src/tor_osint"]
 
-[tool.setuptools.package-data]
-tor_osint = ["static/*"]
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/tests", "/docs/*.md", "/CHANGELOG.md", "/SECURITY.md", "/LICENSE"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

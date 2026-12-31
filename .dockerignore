@@ -1,8 +1,14 @@
 .git
+.github
 .venv
 venv
 data
 results
+tests
+docs
+contrib
+dist
+build
 **/__pycache__
 *.egg-info
 .pytest_cache

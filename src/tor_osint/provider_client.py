@@ -143,6 +143,8 @@ class ProviderClient:
                 data = _parse_json(body)
             except (ProviderError, PassivePolicyError, OSError, http.client.HTTPException) as exc:
                 reason = str(exc) if isinstance(exc, (ProviderError, PassivePolicyError)) else ""
+                if isinstance(exc, socket.gaierror):
+                    reason = "no se pudo resolver el nombre del proveedor (sin red o sin DNS)"
                 reason = reason or f"error de conexión: {type(exc).__name__}"
                 log.debug("%s: %s", provider, exc)
                 audit(conn, "provider.error", provider=provider, indicator=indicator, reason=reason)

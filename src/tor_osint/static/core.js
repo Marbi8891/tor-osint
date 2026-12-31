@@ -104,9 +104,17 @@ export function highlighted(snippet) {
   return out;
 }
 
+let fieldId = 0;
+
+/** Control con etiqueta visible asociada por id (envolver un select mezclaría sus opciones). */
+export function field(label, control) {
+  control.id ||= `field-${++fieldId}`;
+  return h("div", { class: "field" }, h("label", { for: control.id }, label), control);
+}
+
 export function table(headers, rows, emptyText = "Sin datos.") {
   if (!rows.length) return h("p", { class: "empty panel" }, emptyText);
-  return h("div", { class: "table-wrap" },
+  return h("div", { class: "table-wrap", tabindex: 0, role: "region", "aria-label": "Tabla de datos" },
     h("table", {},
       h("thead", {}, h("tr", {}, headers.map((hd) =>
         h("th", { class: [hd.num ? "num" : "", hd.cls || ""].join(" ").trim() || null, scope: "col" }, hd.label ?? hd)))),
